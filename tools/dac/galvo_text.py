@@ -147,17 +147,19 @@ def max_jump(points):
 
 class DryWriter:
     """Stands in for GP8403 with --dry-run: decodes and records what would be sent."""
-    def __init__(self):
+    def __init__(self, range_volts=5):
+        self.range_volts = range_volts
         self.retries = 0
         self.max_code = 0
         self.trace = []
 
     def write_encoded(self, group):
         for msg in group:
-            gp8403.check_payload(msg)
+            gp8403.check_payload(msg, self.range_volts)
         codes = dict(decode_payload(group))
         self.max_code = max(self.max_code, *codes.values())
-        self.trace.append((code_to_volts(codes[2]), code_to_volts(codes[4])))
+        self.trace.append((code_to_volts(codes[2], self.range_volts),
+                           code_to_volts(codes[4], self.range_volts)))
 
     def refresh_range(self):
         pass
