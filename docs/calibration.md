@@ -2,7 +2,7 @@
 
 How the cameras, the stereo pair and the galvo are calibrated before a run, and which parts keep themselves up to date while the system runs.
 
-**Status:** camera intrinsics run today ([`tools/calib/`](../tools/calib/README.md)). The stereo and galvo steps and the online updates described here are the plan; their tools do not exist yet.
+**Status (2026-11-30):** camera intrinsics run ([`tools/calib/`](../tools/calib/README.md)). Galvo step 2 runs with the fast rig in [`tools/stereo/`](../tools/stereo/) (`campaign.py`, `analyse_campaign.py`); results and findings: [calibration-2026-11-30.md](test-reports/calibration-2026-11-30.md). Stereo step 1 is still provisional (pitch/roll from laser spots, borrowed intrinsics). The laser startup routine below replaces step 3; it is designed, not built.
 
 ## Principle: positions from the CAD, angles from measurement
 - **Position errors stay small.** A part that sits 1 mm off moves the result by about 1 mm, even at 3 m. The printed head places everything to within about a millimetre, so positions come from the CAD and are never fitted.
@@ -147,3 +147,46 @@ The aim is forgiving of yaw: the galvo sits midway between the cameras, so a dep
 - **Separate windows per camera.** A 1° pitch or roll difference puts the ball about 17 px higher in one image than the other, which matters for a 64-row window. Project the predicted 3D point into each camera separately; don't use the same rows for both.
 - **Don't rectify.** Rectifying toed-in cameras costs field of view, and only one point per frame is triangulated. Undistort the two centroids and triangulate directly.
 - **One reference frame.** Everything is in camera A's frame. Don't mix in the head's frame or the CAD pitch of 15°; the calibration absorbs them.
+
+## Measured 2026-11-30: what changes in this plan
+Details and numbers: [calibration-2026-11-30.md](test-reports/calibration-2026-11-30.md).
+
+- **The galvo needs more than 4 numbers.** Per mirror: gain, offset, a hysteresis half-band (±1–2 mrad optical, grows with the step size) and a 9-point linearity table (a repeatable ±2 mrad wave over the code range). Plus one galvo roll (−1.18°). Held-out aim error at 0.5 m: 3.1 mm with 4 numbers, 1.0 mm with all of them.
+- **Channels:** DAC ch1 drives the lower (horizontal) mirror, ch0 the upper (vertical) one. The fit finds this from the data.
+- **Steps 0/1 need room:** the board must be ≥ 70 cm away. Point the head into the room for them; the wall at ~0.5 m is too close.
+- **Step 3 as written fails at a single short distance.** Spots on one plane can't separate a parallel shift of the beam from an angle; a 2 mm shift re-fitted at 0.5 m becomes an 8 mm aim error at 3 m. Replaced by the startup routine below.
+- **Repeatability is good:** spot noise 0.01–0.07 px, mirrors settled within 2 frames at 230 fps without overshoot, drift 0.1–0.2 px over 5 min. The fast campaign (8 runs, ~1300 galvo steps) takes 4.4 min.
+
+## Laser startup routine (replaces step 3)
+Goal: after the laser was taken out and put back, get its pose in under a second at every start, without a target, then keep it right while running.
+
+**What changes when the laser is re-inserted:** the incoming beam's direction (2 angles) and position (2 shifts, ±3 mm slider range). Everything else (galvo gains, hysteresis, table, roll, camera poses) stays from the offline calibration.
+
+**Startup (active, < 0.5 s):**
+1. Fire 6–9 codes spread over the field, each reached from the same direction (pre-point 0.5 V below, so the hysteresis state is known). At 130 fps and ~50 ms per code that is ~0.4 s.
+2. Triangulate each spot. The spots must lie at **two or more depths**, or on a surface that is clearly tilted, otherwise shift and angle can't be told apart (see above). In the room this is normally given (wall + floor/table, or the ball's background); on a single flat wall close by, fit only the 2 angles and keep the shifts from the last good value.
+3. Fit 4 numbers: laser yaw, pitch, shift y, shift z, with the galvo model's incoming beam (the two-mirror model in `tools/stereo/galvo.py` already takes `laser_tilt` and `laser_shift`). Check: residual per spot < ~1 mrad, otherwise reject and keep the old values.
+
+**Running (passive):** the laser-on frames that the doc already plans for the miss measurement (every Nth frame) give the spot next to the ball. Feed the miss into the same 4 numbers slowly (seconds), clamped, as in the rules above. This also follows creep and the hysteresis state the static model can't predict.
+
+**Why this is worth it:** a 1° laser tilt is ~50 mm at 3 m; the routine takes it to the level of the galvo model (~1–2 mrad). Without re-fitting the shift, a 2 mm shift alone stays a ~2 mm error at all distances, which is acceptable; mis-fitting it as an angle is not.
+
+## Latency map (move → measurement), measured 2026-11-30
+From the fast rig's logs (galvo move times and frame times on the Pi 4's clock, Pi 3 mapped over the sync wire). The measured "move start → first frame showing the jump" was **18–20 ms** at 1280x800 / 130 fps and **11–14 ms** at 640x400 / 230 fps.
+
+| Piece | 1280x800 @ 130 fps | 640x400 @ 230 fps | ROI 320x128 @ 678 fps (crop eval.) |
+|---|---|---|---|
+| DAC ramp to target (0.1 V/update, ~0.45 V/ms) | 1–10 ms (step size) | same | same |
+| Mirror settling after the ramp | ≤ 1 frame, no overshoot | ≤ 1 frame | – |
+| Wait for the next exposure (half a frame on average) | 3.9 ms | 2.2 ms | 0.7 ms |
+| Exposure (500 µs, the middle counts) | 0.25 ms | 0.25 ms | 0.25 ms |
+| Readout | 6.4 ms (800 rows) | 3.2 ms | 1.0 ms |
+| `rpicam-raw` → pipe → `spotd` (buffering, bursts) | ~5–8 ms (rest of the measured total) | ~4–6 ms | 0.26 ms DQBUF + 0.4 ms copy/detect (V4L2 direct) |
+| Detection (`spotd`, full frame) | < 1 ms | < 0.5 ms | 0.15 ms |
+| **Exposure → spot on the Pi** | **~12–15 ms** | **~8–10 ms** | **~1.85 ms** |
+
+Takeaways:
+- **The calibration rig is fine as is;** latency only shifts the matching window.
+- **For tracking, the libcamera path costs ~5–8 ms of buffering on top of the readout.** The direct V4L2 path from the crop evaluation (ROI, `roi_test.c`) avoids it: ~1.85 ms from exposure to packet. Use that for the loop.
+- **The galvo ramp is a design choice:** at the current 0.1 V/update a 4 V jump takes 10 ms. The mirrors settled without overshoot even at that rate, so a faster ramp (the other scripts allow 1 V/ms) is worth testing for the loop.
+- The loop's lead time is then roughly: exposure→detection ~2 ms + UART/compute ~0.5 ms + DAC ramp (step-dependent, 1–10 ms) + mirror settle (< 4 ms) + half the frame period.
