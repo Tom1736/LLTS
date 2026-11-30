@@ -72,6 +72,8 @@ Free-running, the two cameras were half a millisecond apart. Locked, they sit wi
 
 Automatic capture from a tablet checkerboard, 60 views, 0.148 px reprojection error. Measured field of view 66.7° × 44.8°. [Report](docs/test-reports/test-results-2026-11-02.md)
 
+The full plan for stereo, galvo and real-time calibration: [calibration](docs/calibration.md).
+
 ### Beam and mount
 
 The DAC scripts already draw circles, squares and text with the galvo, with hard voltage caps and slew limits to protect the mirrors ([`tools/dac/`](tools/dac/), [analog stage](docs/galvo-analog-stage.md)). Driven from the Pi 4B through the ±5 V stage, the galvo draws its largest square (±5 V on both axes) at 11 laps/s. The head is modelled with the camera fields of view and the ±30° scan cone, so none of them touch the frame ([CAD](cad/head-mount/README.md)).
