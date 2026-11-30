@@ -1,0 +1,10 @@
+{
+  "pitch_deg": -2.2857348178631396,
+  "roll_deg": 0.466345095152866,
+  "yaw_deg": 0.0,
+  "cal_A": "calib/zero-2026-11-02/calibration.json",
+  "cal_B": "calib/zero-2026-11-02/calibration.json",
+  "note": "PROVISIONAL: pitch/roll from laser-spot epipolar error, yaw = CAD, both cameras use the Pi Zero's intrinsics. Replace with steps 0/1 (checkerboard).",
+  "epipolar_rms_px": 0.9850084625820015,
+  "source": "recordings/calib-2026-11-30-fast"
+}

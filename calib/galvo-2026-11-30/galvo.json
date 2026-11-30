@@ -1,0 +1,22 @@
+{
+  "gain_rad_per_V": [
+    0.03419906112724354,
+    -0.033817795970989856
+  ],
+  "offset_V": [
+    4.908110831514765,
+    4.397761125777371
+  ],
+  "dac_channel_for_mirror": [
+    1,
+    0
+  ],
+  "mirror": [
+    "M1 lower, horizontal scan",
+    "M2 upper, vertical scan"
+  ],
+  "model": "mirror angle [rad] = gain * (dac_volts[channel] - offset); optical = 2 x mirror",
+  "geometry": "CAD (llts_head.scad), mirror gap 10.5 mm, frame = camera A",
+  "holdout_miss_rms_mm": 3.2210997036852276,
+  "source": "recordings/calib-2026-11-30/step2"
+}
