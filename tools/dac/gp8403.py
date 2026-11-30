@@ -1,9 +1,10 @@
 """DFRobot Gravity 2-channel I2C DAC (GP8403) with a hard output cap, plus a GPIO scope marker.
 
 Two output ranges, chosen per GP8403 instance (range_volts):
-  5  (default)  0-5 V. All galvo scripts use this; nothing changes for them.
-  10            0-10 V, since the hardware upgrade of 2026-11-18. Only scripts that ask
-                for it explicitly (dac_sine.py --range 10) get it.
+  5  (default)  0-5 V. The galvo scripts use this unless told otherwise.
+  10            0-10 V, since the hardware upgrade of 2026-11-18 (analog stage, +-5 V at
+                the galvo). Only scripts that ask for it explicitly get it
+                (dac_sine.py --range 10, galvo_square.py --range 10).
 Every output in this repo goes through this module, and these things keep it at or
 below the cap of the range in use (MAX_VOLTS = 5 V, MAX_VOLTS_10V = 10 V):
   1. The range register is set to the instance's range before the first data write,
@@ -18,8 +19,9 @@ This is a software cap; the chip's real full scale has a tolerance. Measure the 
 code 4095 once per range and enter it as FULL_SCALE_VOLTS / FULL_SCALE_VOLTS_10V: if it
 reads e.g. 5.06 V, the 5 V cap drops to code 4046.
 
-Wiring (Gravity -> Pi 3B header): + pin 1 (3.3 V), - pin 6 (GND), C pin 5 (SCL), D pin 3 (SDA).
-I2C bus 1 runs at 400 kHz on the 3B (dtparam=i2c_arm_baudrate=400000). Address 0x5F.
+Wiring (Gravity -> Pi header, same pins on the Pi 4B since 2026-11-30 and on the 3B before):
++ pin 1 (3.3 V), - pin 6 (GND), C pin 5 (SCL), D pin 3 (SDA). Channel 0 = X, channel 1 = Y.
+I2C bus 1 runs at 400 kHz (dtparam=i2c_arm_baudrate=400000). Address 0x5F.
 No Python packages needed: talks to /dev/i2c-1 and /dev/gpiomem directly.
 """
 import fcntl
@@ -217,7 +219,8 @@ def decode_payload(group):
 
 
 class Marker:
-    """Scope trigger on a GPIO, via direct register writes on /dev/gpiomem (BCM2837).
+    """Scope trigger on a GPIO, via direct register writes on /dev/gpiomem (BCM2837 on the
+    3B; the Pi 4B's BCM2711 has the same GPFSEL/GPSET0/GPCLR0 offsets).
 
     A register write takes well under 1 us, so the edge marks the moment the script starts
     a DAC write with practically no delay of its own. Default GPIO 27 = header pin 13,

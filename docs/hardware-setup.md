@@ -1,32 +1,35 @@
-# Hardware und Zugang (Stand 2026-11-02)
+# Hardware und Zugang (Stand 2026-11-30)
 
 ## Geräte im WLAN (192.168.1.0/24)
-| | Pi Zero W | Pi 3B |
-|---|---|---|
-| IP | **192.168.1.48** | **192.168.1.94** |
-| Hostname | `pizero` | – |
-| MAC | b8:27:eb:43:13:ce | b8:27:eb:7a:1b:5e |
-| Modell | Raspberry Pi Zero W Rev 1.1: ARMv6, **1 Kern**, 426 MB RAM | Raspberry Pi 3 Model B Rev 1.2, 64-bit |
-| OS | Raspbian 13, Kernel 6.18.50+rpt-rpi-v6 | Debian 13, Kernel 6.18.50 |
-| libcamera / rpicam-apps | 0.7.2 / 1.13.0 | 0.7.2 / 1.14.0 |
-| Benutzer | `tom` | `tom` |
-| Kamera | OV9281, Bild steht auf dem Kopf (Kamera um 180° gedreht montiert) | OV9281 |
-| Ergebnisse | [test-results-2026-11-02.md](test-reports/test-results-2026-11-02.md) | [test-results-2026-10-29.md](test-reports/test-results-2026-10-29.md) |
+| | Pi Zero W | Pi 3B | Pi 4B |
+|---|---|---|---|
+| IP | **192.168.1.48** | **192.168.1.94** | **192.168.1.88** (WLAN), 192.168.1.87 (LAN) |
+| Hostname | `pizero` | – | `raspberry` |
+| MAC | b8:27:eb:43:13:ce | b8:27:eb:7a:1b:5e | WLAN 98:fe:54:22:6e:2a, LAN 98:fe:54:22:6e:29 |
+| Modell | Raspberry Pi Zero W Rev 1.1: ARMv6, **1 Kern**, 426 MB RAM | Raspberry Pi 3 Model B Rev 1.2, 64-bit | Raspberry Pi 4 Model B Rev 1.5, 4 Kerne, 2 GB RAM |
+| OS | Raspbian 13, Kernel 6.18.50+rpt-rpi-v6 | Debian 13, Kernel 6.18.50 | Debian 13, Kernel 6.18.34+rpt-rpi-v8 |
+| libcamera / rpicam-apps | 0.7.2 / 1.13.0 | 0.7.2 / 1.14.0 | 0.7.1 / – |
+| Benutzer | `tom` | `tom` | `tom` |
+| Kamera | OV9281, Bild steht auf dem Kopf (Kamera um 180° gedreht montiert) | OV9281 | OV9281 (in `config.txt` eingetragen) |
+| Rolle | Kamera-Knoten B | Kamera-Knoten A, bisher Hauptschleife | **Neuer Hauptknoten**, steuert seit 2026-11-30 den Galvo-DAC |
+| Ergebnisse | [test-results-2026-11-02.md](test-reports/test-results-2026-11-02.md) | [test-results-2026-10-29.md](test-reports/test-results-2026-10-29.md) | [galvo-analog-stage.md](galvo-analog-stage.md#test-on-the-pi-4-2026-11-30) |
 
 - **Die IPs kommen per DHCP und können sich ändern.** Am besten im Router fest reservieren.
-- **Pi finden:** In der Geräteliste des Routers oder mit `arp -a` am PC. Raspberry Pis dieser Generation haben MAC-Adressen, die mit `b8-27-eb` beginnen.
-- **Passwort:** nicht im Repo, im Team nachfragen. `sudo` verlangt ebenfalls das Passwort.
+- **Pi finden:** In der Geräteliste des Routers oder mit `arp -a` am PC. Pi Zero W und Pi 3B haben MAC-Adressen, die mit `b8-27-eb` beginnen, der Pi 4B mit `98-fe-54`.
+- **Passwort:** nicht im Repo, im Team nachfragen. `sudo` verlangt ebenfalls das Passwort (auch auf dem Pi 4B).
+- **Pi 4B im WLAN:** seit 2026-11-30 im Router-WLAN (5 GHz, Kanal 52), eingerichtet mit NetworkManager (`nmcli`), verbindet sich nach einem Neustart selbst. Das LAN-Kabel ist nicht mehr nötig; ohne Kabel ist der Pi nur unter .88 erreichbar.
 
 ## Verbinden
 ```
 ssh tom@192.168.1.48        # Zero
 ssh tom@192.168.1.94        # 3B
+ssh tom@192.168.1.88        # 4B (WLAN)
 ```
 **SSH-Schlüssel hinterlegen**, einmalig pro Pi (danach kein Passwort mehr nötig). Für die Windows-Eingabeaufforderung:
 ```
 type %USERPROFILE%\.ssh\id_ed25519.pub | ssh tom@<ip> "mkdir -p ~/.ssh && chmod 700 ~/.ssh && cat >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys"
 ```
-Stand 2026-11-03 ist auf beiden Pis ein Schlüssel vom Mac hinterlegt (SSH-Aliase `pi3` und `pizero`).
+Stand 2026-11-03 ist auf beiden Pis ein Schlüssel vom Mac hinterlegt (SSH-Aliase `pi3` und `pizero`). Seit 2026-11-30 auch auf dem Pi 4B (Schlüssel `~/.ssh/pi4`, Alias `pi4`; der Alias zeigt noch auf die LAN-Adresse .87, über WLAN `ssh -o HostName=192.168.1.88 pi4`).
 
 ## Kamera-Konfiguration
 
@@ -44,6 +47,28 @@ Auf beiden Pis liegt eine Sicherung der vorherigen Datei als `config.txt.bak-202
 
 **Pi 3B, DAC-Test (2026-11-16):** Zusätzlich `dtparam=i2c_arm_baudrate=400000` direkt unter `dtparam=i2c_arm=on` (Header-I2C, GPIO2/3, `/dev/i2c-1`), Sicherung als `config.txt.bak-2026-11-16`. Der GP8403-DAC antwortet auf Adresse 0x5F, Test: [tools/dac/dac_test.py](../tools/dac/dac_test.py), Latenz-Marker auf GPIO 27 (Pin 13).
 
+## Pi 4B: Galvo-DAC (2026-11-30)
+Seit 2026-11-30 hängt der GP8403-DAC am Pi 4B statt am Pi 3B.
+
+**`config.txt`:** `dtparam=i2c_arm=on` und `dtparam=i2c_arm_baudrate=400000` (Header-I2C, GPIO2/3, `/dev/i2c-1`, 400 kHz), dazu `i2c-dev` in `/etc/modules` und das Paket `i2c-tools`. Sicherung der vorherigen Datei als `config.txt.bak-2026-11-30`. Prüfen mit `/usr/sbin/i2cdetect -y 1` (liegt nicht im `PATH` von `tom`): Der DAC antwortet auf **0x5F**.
+
+**Verkabelung** (Gravity-DAC → Pi-4B-Header, gleiche Pins wie am 3B):
+| DAC | Pi 4B | Warum |
+|---|---|---|
+| + (VCC) | Pin 1 (3,3 V) | Die Pull-ups des Moduls hängen an VCC. Mit 5 V lägen 5 V an GPIO2/3, die nur 3,3 V vertragen. |
+| − (GND) | Pin 6 (GND) | Einzige Masseverbindung des Pi zur Analogstufe |
+| D (SDA) | Pin 3 (GPIO2) | |
+| C (SCL) | Pin 5 (GPIO3) | |
+
+- **Masse sternförmig:** DAC-GND geht auf den gemeinsamen Massepunkt der Analogstufe ([galvo-analog-stage.md](galvo-analog-stage.md)). Keine zweite Masseleitung vom Pi zum Breadboard oder zu den Galvo-Treibern, sonst entsteht eine Masseschleife, und der Galvostrom landet als Störung auf X/Y.
+- **Kurze Leitungen** (unter ca. 20 cm), SDA und SCL jeweils neben einer Masseleitung oder verdrillt, weg von den Versorgungsleitungen der Galvo-Treiber.
+- **Pi-Netzteil:** eigenes 5-V/3-A-USB-C-Netzteil, nie aus der ±12-V-Versorgung oder dem MB102.
+- **Header-I2C und Kamera-I2C sind getrennte Busse** (die Kamera nutzt den Bus im CSI-Anschluss). ROI-Schreibzugriffe und DAC-Schreibzugriffe warten also nicht aufeinander.
+- Der Scope-Marker auf GPIO 27 (Pin 13) läuft auch auf dem Pi 4B: Der BCM2711 hat dieselben GPIO-Register (GPFSEL, GPSET0, GPCLR0) wie der BCM2837.
+- **Frei halten:** Pin 11/12 (GPIO17/18, Frame-Sync), GPIO14/15 (UART vom Zero), GPIO7-11 (SPI0, für einen späteren SPI-DAC mit LDAC).
+- **Skripte** liegen auf dem Pi 4B unter `~/llts/tools/dac` (Kopie von [tools/dac](../tools/dac/)).
+- **Kanäle:** Kanal 0 = X, Kanal 1 = Y. Bis 2026-11-30 war das am Aufbau vertauscht (Kanal 0 bewegte Y), die Leitungen wurden umgesteckt.
+
 Modi (beide Pis gleich):
 | Format | 640x400 | 1280x720 | 1280x800 |
 |---|---|---|---|
@@ -56,6 +81,8 @@ Die libcamera-Angaben für R8 sind ca. 4 % zu hoch, siehe die Messungen in [test
 - Der Treiber streamt mit **Mirror und Flip** (Register 0x3820/0x3821). Bildkoordinaten (Ausgabe-Pixel) und Sensor-Array-Koordinaten sind also gespiegelt; `tools/crop/roi.py` rechnet das um.
 
 ## Frame-Sync-Verkabelung
+Stand vor dem Pi 4B; wenn der Pi 4B den Takt übernimmt, gelten dieselben Pins am Pi 4B.
+
 Der Pi 3 gibt auf GPIO18 einen 10-Hz-PWM-Takt aus. Beide Pis lesen ihn auf GPIO17 ein und regeln ihre Kamera darauf (siehe [tools/sync/README.md](../tools/sync/README.md)).
 | Von | Nach |
 |---|---|
@@ -69,7 +96,7 @@ Der Pi 3 gibt auf GPIO18 einen 10-Hz-PWM-Takt aus. Beide Pis lesen ihn auf GPIO1
 ## Wichtig
 - ⚠️ **Das Kamerakabel nie unter Strom ab- oder anstecken.** Danach liefert der Sensor nichts mehr (`stream on failed in subdev`, `Device timeout`). Nur ein Neustart hilft, und das Abstecken kann die Hardware beschädigen.
 - **Zero W:**
-  - **Nur 2,4-GHz-WLAN.**
+  - **Nur 2,4-GHz-WLAN** (der Pi 4B ist im 5-GHz-Netz).
   - **Kleiner 22-poliger Kameraanschluss**, braucht ein Adapterkabel von 22 auf 15 Pins.
   - Nur 1 langsamer Kern. Das Livebild in 1280x800 lastet ihn zu ca. 100 % aus.
   - Hohe Bildraten wie am 3B (bis 288 fps, mit ROI über 1000 fps) sind auf dem Zero **noch nicht getestet**; das ist Test 8. In der [Systemarchitektur](system-architecture.md) ist der Zero als Kamera-Knoten B vorgesehen. Ob er Aufnahme, ROI-Kopie und Schwerpunkt im Takt schafft, ist offen.

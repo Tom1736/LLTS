@@ -15,7 +15,7 @@ Low-latency laser tracking of a ping pong ball. Two synchronised global-shutter 
 | | |
 |---|---|
 | Cameras | 2 × OV9281, 1280×800 mono, global shutter, 2.85 mm f/2 |
-| Compute | Raspberry Pi 3B (camera A, main loop) and Raspberry Pi Zero W (camera B) |
+| Compute | Raspberry Pi 4B (new main node, drives the galvo DAC since 2026-11-30), Raspberry Pi 3B (camera A, main loop so far) and Raspberry Pi Zero W (camera B) |
 | Beam | XY galvo with drivers, laser module |
 | Galvo drive | GP8403 2-channel I2C DAC, LM324 stage mapping 0–10 V to ±5 V, separate 5 V reference |
 | Sync | 10 Hz hardware PWM from the Pi 3B to both Pis, one wire |
@@ -74,7 +74,7 @@ Automatic capture from a tablet checkerboard, 60 views, 0.148 px reprojection er
 
 ### Beam and mount
 
-The DAC scripts already draw circles, squares and text with the galvo, with hard voltage caps and slew limits to protect the mirrors ([`tools/dac/`](tools/dac/), [analog stage](docs/galvo-analog-stage.md)). The head is modelled with the camera fields of view and the ±30° scan cone, so none of them touch the frame ([CAD](cad/head-mount/README.md)).
+The DAC scripts already draw circles, squares and text with the galvo, with hard voltage caps and slew limits to protect the mirrors ([`tools/dac/`](tools/dac/), [analog stage](docs/galvo-analog-stage.md)). Driven from the Pi 4B through the ±5 V stage, the galvo draws its largest square (±5 V on both axes) at 11 laps/s. The head is modelled with the camera fields of view and the ±30° scan cone, so none of them touch the frame ([CAD](cad/head-mount/README.md)).
 
 <p align="center">
   <img src="cad/head-mount/preview_front.png" alt="CAD model of the head" width="54%">

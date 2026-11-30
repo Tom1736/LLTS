@@ -1,5 +1,5 @@
 # System architecture: block diagram, 2026-11-02
-Hosts: Pi Zero `tom@192.168.1.48`, Pi 3B `tom@192.168.1.94`. Access and setup are in [hardware-setup.md](hardware-setup.md); the password is not kept in the repo.
+Hosts: Pi Zero `tom@192.168.1.48`, Pi 3B `tom@192.168.1.94`, Pi 4B `tom@192.168.1.88` (main node and galvo DAC since 2026-11-30). Access and setup are in [hardware-setup.md](hardware-setup.md); the password is not kept in the repo.
 
 Parts: [galvo](https://de.aliexpress.com/item/1005010190669822.html), [cameras](https://www.bastelgarage.ch/1mp-ov9281-global-shutter-camera-79-fov-for-raspberry-pi-4b-5?search=OV9281).
 
