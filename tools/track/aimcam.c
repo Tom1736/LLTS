@@ -14,8 +14,12 @@
 //     the object merges with it into one blob that is rejected: hang the object on a string.
 //     Rejected blobs are counted in a "# rejected" comment line every 2 s.
 // Laser spot: spot.h, in the same frame. With the exposure needed for the object the spot is
-//   saturated; its centroid is still the centre of the saturated disc. Keep the gain low: at
-//   gain 48 and 9.6 ms the lamp-lit part of the wall saturates and the spot disappears in it.
+//   saturated; its centroid is still the centre of the saturated disc. Keep exposure x gain at
+//   about today's: at gain 48 and 9.6 ms the lamp-lit part of the wall saturates and the spot
+//   disappears in it.
+// Exposure: 1 ms (125 lines) at gain 154 by default since 2026-12-02 (was 9.6 ms at gain 16, the
+//   same brightness): the object is sampled ~4.3 ms later in each frame and a fast ball stays a
+//   round blob instead of a streak. Same detection and stereo quality in a side-by-side run.
 //
 // Frame sync (framesync.h): frames are locked to the 10 Hz reference pulse on GPIO17 (-l), so
 //   the cameras of both Pis expose at the same moments (+-10 us). Without a pulse the camera
@@ -36,7 +40,7 @@
 //   /dev/ttyAMA0), raw at -B baud (default 3000000), with " *XX" before the newline: XX = XOR of
 //   all bytes before " *" in hex, so the receiver (follow3d.py --serial) drops damaged lines.
 //
-// usage: aimcam [-f fps] [-e exposure_lines] [-g gain] [-r percent] [-m min_px] [-b black]
+// usage: aimcam [-f fps] [-e exposure_lines (125)] [-g gain (154)] [-r percent] [-m min_px] [-b black]
 //               [-d dark_max] [-M max_px] [-R round_min] [-c spot_contrast] [-n frames] [-s bg.pgm] [-w dir]
 //               [-l gpio_line] [-S] [-u host:port] [-t tty] [-B baud]
 //   -d  the blob must average below this fraction of its thresholds (above black), default
@@ -679,7 +683,7 @@ static int replay(const char *bgpath, char **frames, int nf, int ratio, int minc
 
 int main(int argc, char **argv) {
     double fps = 100;
-    int expo = -1, gain = 16, ratio = 65, minc = 40, nmax = 0, o;
+    int expo = 125, gain = 154, ratio = 65, minc = 40, nmax = 0, o;
     const char *save = NULL, *wdir = NULL, *replay_bg = NULL, *peer = NULL, *tty = NULL;
     int baud = 3000000;
     int nsaved = 0, gline = 17, use_sync = 1;
