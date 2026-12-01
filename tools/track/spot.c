@@ -94,6 +94,10 @@ int main(int argc, char **argv) {
     set_ctrl(sd, V4L2_CID_VBLANK, vblank, "vblank");
     set_ctrl(sd, V4L2_CID_EXPOSURE, expo, "exposure");
     set_ctrl(sd, V4L2_CID_ANALOGUE_GAIN, gain, "gain");
+    // Orientation as libcamera (rpicam-*) leaves it, as in the calibration; the driver's default
+    // after a boot is flip = 1/1 (image turned 180 deg), see aimcam.c.
+    set_ctrl(sd, V4L2_CID_HFLIP, 0, "hflip");
+    set_ctrl(sd, V4L2_CID_VFLIP, 0, "vflip");
 
     struct v4l2_requestbuffers rb = {.count = NBUF, .type = V4L2_BUF_TYPE_VIDEO_CAPTURE, .memory = V4L2_MEMORY_MMAP};
     if (ioctl(fd, VIDIOC_REQBUFS, &rb) < 0) die("reqbufs");

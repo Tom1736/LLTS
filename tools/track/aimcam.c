@@ -32,25 +32,46 @@
 //           a few ms (NTP). e_us = phase error of this frame.
 // -u host:port also sends every frame line (and nothing else) as one UDP datagram, e.g. from the
 //   Pi 3B to the Pi 4B, where follow.py --peer pairs them with its own frames.
+// -t tty  sends every frame line over a serial port as well (the Pis' UART link, GPIO14/15, PL011
+//   /dev/ttyAMA0), raw at -B baud (default 3000000), with " *XX" before the newline: XX = XOR of
+//   all bytes before " *" in hex, so the receiver (follow3d.py --serial) drops damaged lines.
 //
 // usage: aimcam [-f fps] [-e exposure_lines] [-g gain] [-r percent] [-m min_px] [-b black]
 //               [-d dark_max] [-M max_px] [-R round_min] [-c spot_contrast] [-n frames] [-s bg.pgm] [-w dir]
-//               [-l gpio_line] [-S] [-u host:port]
+//               [-l gpio_line] [-S] [-u host:port] [-t tty] [-B baud]
 //   -d  the blob must average below this fraction of its thresholds (above black), default
 //       0.85; lower rejects more shadows, but the apple under the lamp light is only ~0.8
 //   -M  largest blob, px (default 12000; the apple at 0.5 m is ~4000 px at 640x400)
 //   -R  smallest roundness, 0..1 (default 0.6, see shape_ok)
+//   -k K  also print the K darkest qualifying blobs of every frame (whole-frame search), after
+//       e_us: " k u v px ..." in 640x400 px, darkest first (follow3d.py matches them in 3D)
+//   -C port  listen for UDP commands on this port: "bg" learns the background again (1 s)
+//   -O us  frame sync: start the frames this much later than the sync target (negative = earlier),
+//       to cancel a fixed difference between the two cameras that the software can't see
+//       (camera/driver latency). Measured with sync_check.py: the Pi 4B's frames started 160 us
+//       after the Pi 3B's (2026-12-01), so follow3d.py runs the Pi 4B's aimcam with -O -160.
+//   -T  track.c's detector instead: dark if p < ratio * background (default -r 50, -b 0),
+//       background whose threshold is below 15 ignored, blob average below 0.7 of its
+//       thresholds (-d 0.7), no shape check (size, edge, roundness), centroid = mass of the
+//       dark pixels. The bright mask (laser/lamp) stays. -r, -b, -d still override.
 //   -v  print every candidate blob and its measurements (# lines)
 //   -P bg.pgm frame.pgm...  no camera: background from bg.pgm, run the detector on the frames
 //   -w dir  save frames for diagnosis as dir/<seq>_<why>.pgm, at most one per 0.3 s and 60
 //           in all: why = "bigspot" (spot status 2) or "rejected" (no object, blobs rejected)
-// build: gcc -O3 -Wall -o aimcam aimcam.c -lm
+//   -W dir  record every frame that differs from the background (see rec_push): dir/<seq>.pgm,
+//           dir/bg_<seq>.pgm, dir/index.txt. -D diff,min_px (default 25,300) = what counts as a
+//           change, -X MB caps the run (default 2000), -Q frames = RAM queue (default 512, 128 MB)
+// build: gcc -O3 -Wall -pthread -o aimcam aimcam.c -lm
+#define _GNU_SOURCE              // sync_file_range
 #include <errno.h>
+#include <pthread.h>
+#include <sys/stat.h>
 #include <fcntl.h>
 #include <getopt.h>
 #include <linux/gpio.h>
 #include <linux/media-bus-format.h>
 #include <netdb.h>
+#include <netinet/in.h>
 #include <sys/socket.h>
 #include <linux/v4l2-subdev.h>
 #include <linux/videodev2.h>
@@ -64,6 +85,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <termios.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -106,6 +128,34 @@ static uint64_t now_us(void) {
 
 static void die(const char *what) { perror(what); exit(1); }
 
+static speed_t baud_const(int b) {
+    switch (b) {
+        case 115200: return B115200;   case 230400: return B230400;   case 460800: return B460800;
+        case 921600: return B921600;   case 1000000: return B1000000; case 1500000: return B1500000;
+        case 2000000: return B2000000; case 2500000: return B2500000; case 3000000: return B3000000;
+        case 3500000: return B3500000; case 4000000: return B4000000;
+    }
+    return 0;
+}
+
+// Raw serial port for the frame lines, written non-blocking (a full buffer drops the line).
+static int open_tty(const char *path, int baud) {
+    speed_t sp = baud_const(baud);
+    if (!sp) { fprintf(stderr, "-B: unsupported baud rate %d\n", baud); exit(1); }
+    int t = open(path, O_RDWR | O_NOCTTY | O_NONBLOCK);
+    if (t < 0) die(path);
+    struct termios tio;
+    if (tcgetattr(t, &tio) < 0) die("tcgetattr");
+    cfmakeraw(&tio);
+    tio.c_cflag |= CLOCAL | CREAD;
+    tio.c_cflag &= ~CRTSCTS;
+    cfsetispeed(&tio, sp);
+    cfsetospeed(&tio, sp);
+    if (tcsetattr(t, TCSANOW, &tio) < 0) die("tcsetattr");
+    tcflush(t, TCIOFLUSH);
+    return t;
+}
+
 static void set_ctrl(int fd, uint32_t id, int32_t val, const char *name) {
     struct v4l2_control c = {.id = id, .value = val};
     if (ioctl(fd, VIDIOC_S_CTRL, &c) < 0) die(name);
@@ -117,6 +167,24 @@ static uint16_t stamp[FS], cur;
 static int32_t stack[FS];
 static int nmin = 300, nmax_px = 12000, black = 4;
 static float dark_max = 0.85f, round_min = 0.6f;
+static int tc_mode;                               // -T: track.c's detector (see make_thresholds, find)
+#define TC_THR_MIN 15                             // track.c: threshold below this = too dark, ignored
+// -k K: also report the K darkest qualifying blobs of the frame (for stereo matching on the Pi 4B)
+#define KMAX 8
+static int kmax = 1, ntop;
+static blob_t top[KMAX];                          // sorted by darkness, darkest first
+
+static int64_t darkness(const blob_t *b) { return (int64_t)b->st - (int64_t)b->sp; }
+
+static void top_insert(const blob_t *b) {
+    int64_t d = darkness(b);
+    int i;
+    if (ntop < kmax) i = ntop++;
+    else if (darkness(&top[kmax - 1]) >= d) return;
+    else i = kmax - 1;
+    while (i > 0 && darkness(&top[i - 1]) < d) { top[i] = top[i - 1]; i--; }
+    top[i] = *b;
+}
 static uint32_t rej_size, rej_edge, rej_round;   // rejected blobs (>= min px) since the last report
 static int verbose;                               // -v: print every candidate blob
 static int16_t rmin[H], rmax[H];                  // per-row extent of the blob being filled
@@ -198,43 +266,161 @@ static int find(const uint8_t *p, int x0, int y0, int x1, int y1, blob_t *best) 
                     printf("#   candidate %u px, bbox x %d-%d y %d-%d, darkness %.2f of threshold (max %.2f)\n",
                            b.n, b.x0, b.x1, b.y0, b.y1, dark / (lim / dark_max), dark_max);
                 if (b.n < (uint32_t)nmin || dark >= lim) continue;
-                if (!shape_ok(&b)) continue;
+                if (!tc_mode && !shape_ok(&b)) continue;   // track.c has no shape check
                 if (!found || b.st - b.sp > best->st - best->sp) { *best = b; found = 1; }
+                if (kmax > 1) top_insert(&b);
             }
         }
     return found;
 }
 
+static float blob_u(const blob_t *b) { return tc_mode ? (float)b->sx / b->n : b->fsx / b->fn; }
+static float blob_v(const blob_t *b) { return tc_mode ? (float)b->sy / b->n : b->fsy / b->fn; }
+
+static int have;                 // track(): an object was found in the last frame
+
 static int track(const uint8_t *p, float *cx, float *cy, uint32_t *n) {
-    static int have;
     static float lx, ly;
     blob_t b = {0};
     int mode = 0;
     if (++cur == 0) { memset(stamp, 0, sizeof stamp); cur = 1; }
-    if (have) {
+    ntop = 0;
+    if (have && kmax == 1) {           // -k > 1: always the whole frame, so every candidate is seen
         int px = lroundf(lx), py = lroundf(ly);
         if (find(p, px - SEARCH_R, py - SEARCH_R, px + SEARCH_R + 1, py + SEARCH_R + 1, &b)) mode = 1;
     }
     if (!mode && find(p, 0, 0, W, H, &b)) mode = 2;
     if (!mode) { have = 0; *cx = *cy = -1; *n = 0; return 0; }
-    *cx = b.fsx / b.fn; *cy = b.fsy / b.fn; *n = b.n;
+    *cx = blob_u(&b); *cy = blob_v(&b);      // track.c (-T): mass of the dark pixels; else the filled blob
+    *n = b.n;
     lx = *cx; ly = *cy; have = 1;
     return mode;
 }
 
+// -W dir: record every frame that differs from the background, for working on the detector.
+// A pixel has changed if it is more than rec_diff grey levels from its background; pixels near a
+// bright background (laser, lamp: the detector's own mask), at or above BRIGHT now (the laser
+// spot), or within REC_SPOT_R of the spot found in this frame (its glow) don't count. A frame with
+// at least rec_minpx changed pixels is copied into a RAM queue and written as dir/<seq>.pgm by a
+// writer thread, so the frame loop never waits for the SD card; with the queue full the frame is
+// dropped (counted). dir/index.txt: one line per frame, "file changed_px background_file" and
+// then aimcam's frame line for it. Every learned background is written as dir/bg_<seq>.pgm (the
+// mean the thresholds come from), so  aimcam -T -P dir/bg_X.pgm dir/*.pgm  replays the detector.
+#define REC_SPOT_R 36
+static uint8_t bg_img[FS], rec_lo[FS], rec_hi[FS];
+static int rec_diff = 25, rec_minpx = 300;
+
+typedef struct { int kind; uint32_t seq; int px; char line[400]; uint8_t *img; } rec_t;   // kind 1 = background
+static rec_t *rq;
+static int rq_n = 512, rq_head, rq_tail, rq_count, rq_stop;
+static pthread_mutex_t rq_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t rq_cv = PTHREAD_COND_INITIALIZER;
+static const char *rec_dir;
+static FILE *rec_index;
+static uint64_t rec_max = 2000ull << 20;          // bytes per run (-X MB)
+static uint32_t rec_saved, rec_dropped, rec_capped;
+
+static int changed_px(const uint8_t *p, float su, float sv) {
+    int n = 0, sx0 = W, sx1 = W, sy0 = -1, sy1 = -1;
+    if (su >= 0) {
+        sx0 = (int)su - REC_SPOT_R; sx1 = (int)su + REC_SPOT_R + 1; sy0 = (int)sv - REC_SPOT_R; sy1 = (int)sv + REC_SPOT_R;
+        if (sx0 < 0) sx0 = 0;
+        if (sx1 > W) sx1 = W;
+    }
+    for (int y = 0; y < H; y++) {
+        const uint8_t *r = p + y * W, *lo = rec_lo + y * W, *hi = rec_hi + y * W;
+        int a = W, b = W;                          // skip [a, b) in rows near the spot
+        if (y >= sy0 && y <= sy1) { a = sx0; b = sx1; }
+        for (int x = 0; x < a; x++) n += (r[x] < lo[x]) | ((r[x] > hi[x]) & (r[x] < BRIGHT));
+        for (int x = b; x < W; x++) n += (r[x] < lo[x]) | ((r[x] > hi[x]) & (r[x] < BRIGHT));
+    }
+    return n;
+}
+
+// Queue a frame (kind 0) or a background (kind 1). Never blocks on the disk.
+static void rec_push(int kind, uint32_t seq, int px, const uint8_t *img, const char *line) {
+    pthread_mutex_lock(&rq_mu);
+    if (rq_count == rq_n) { rec_dropped++; pthread_mutex_unlock(&rq_mu); return; }
+    if (kind == 0 && (uint64_t)(rec_saved + rq_count + 1) * FS > rec_max) { rec_capped++; pthread_mutex_unlock(&rq_mu); return; }
+    rec_t *r = &rq[rq_head];
+    pthread_mutex_unlock(&rq_mu);              // the slot is ours until rq_count says so
+    r->kind = kind; r->seq = seq; r->px = px;
+    memcpy(r->img, img, FS);
+    snprintf(r->line, sizeof r->line, "%s", line ? line : "");
+    size_t l = strlen(r->line);
+    if (l && r->line[l - 1] == '\n') r->line[l - 1] = 0;
+    pthread_mutex_lock(&rq_mu);
+    rq_head = (rq_head + 1) % rq_n;
+    rq_count++;
+    pthread_cond_signal(&rq_cv);
+    pthread_mutex_unlock(&rq_mu);
+}
+
+static void *rec_writer(void *arg) {
+    (void)arg;
+    char bgname[32] = "-";
+    for (;;) {
+        pthread_mutex_lock(&rq_mu);
+        while (!rq_count && !rq_stop) pthread_cond_wait(&rq_cv, &rq_mu);
+        if (!rq_count) { pthread_mutex_unlock(&rq_mu); break; }
+        rec_t *r = &rq[rq_tail];
+        pthread_mutex_unlock(&rq_mu);
+        char name[32], path[600];
+        snprintf(name, sizeof name, r->kind ? "bg_%06u.pgm" : "%06u.pgm", r->seq);
+        snprintf(path, sizeof path, "%s/%s", rec_dir, name);
+        FILE *f = fopen(path, "wb");
+        if (f) {
+            fprintf(f, "P5 %d %d 255\n", W, H);
+            fwrite(r->img, FS, 1, f);
+            fflush(f);
+            // Write the data out now and drop it from the page cache, so unwritten pages never pile
+            // up (the SD takes 11 MB/s on the Pi 3B; with a full cache the kernel throttles every
+            // writer). sync_file_range, not fdatasync: no journal commit per file, which made
+            // the writer crawl (5 frames/s) and blocked other writers on the card.
+            sync_file_range(fileno(f), 0, 0, SYNC_FILE_RANGE_WAIT_BEFORE | SYNC_FILE_RANGE_WRITE |
+                                             SYNC_FILE_RANGE_WAIT_AFTER);
+            posix_fadvise(fileno(f), 0, 0, POSIX_FADV_DONTNEED);
+            fclose(f);
+        }
+        if (r->kind) snprintf(bgname, sizeof bgname, "%s", name);
+        else if (rec_index) { fprintf(rec_index, "%s %d %s %s\n", name, r->px, bgname, r->line); fflush(rec_index); }
+        pthread_mutex_lock(&rq_mu);
+        rq_tail = (rq_tail + 1) % rq_n;
+        rq_count--;
+        if (!r->kind) rec_saved++;
+        pthread_mutex_unlock(&rq_mu);
+    }
+    return NULL;
+}
+
 static void make_thresholds(int ratio) {
-    static uint8_t bright[FS];
+    static uint8_t bright[FS], rowmax[FS];
     int blind = 0, masked = 0;
     for (int i = 0; i < FS; i++) bright[i] = bg_sum[i] / CALIB >= BRIGHT;
+    // "a bright pixel within MASK_R in x and y" as a row pass and a column pass (the square
+    // neighbourhood took ~0.45 s on the Pi 3B, during which ~45 frames were lost)
+    for (int y = 0; y < H; y++)
+        for (int x = 0; x < W; x++) {
+            uint8_t m = 0;
+            for (int xx = x - MASK_R; xx <= x + MASK_R && !m; xx++)
+                if (xx >= 0 && xx < W) m = bright[y * W + xx];
+            rowmax[y * W + x] = m;
+        }
     for (int y = 0; y < H; y++)
         for (int x = 0; x < W; x++) {
             int i = y * W + x, bg = bg_sum[i] / CALIB, sig = bg - black, near = 0;
-            for (int dy = -MASK_R; dy <= MASK_R && !near; dy++)
-                for (int dx = -MASK_R; dx <= MASK_R; dx++) {
-                    int yy = y + dy, xx = x + dx;
-                    if (yy >= 0 && yy < H && xx >= 0 && xx < W && bright[yy * W + xx]) { near = 1; break; }
-                }
+            for (int yy = y - MASK_R; yy <= y + MASK_R && !near; yy++)
+                if (yy >= 0 && yy < H) near = rowmax[yy * W + x];
+            bg_img[i] = bg;                                  // -W: background image and change limits
+            rec_lo[i] = near ? 0 : bg > rec_diff ? bg - rec_diff : 0;
+            rec_hi[i] = near ? 255 : bg + rec_diff < 255 ? bg + rec_diff : 255;
             if (near) { thr_map[i] = 0; masked++; continue; }
+            if (tc_mode) {                                   // track.c: percent of the plain mean
+                int t = bg * ratio / 100;
+                if (t < TC_THR_MIN) { thr_map[i] = 0; blind++; continue; }
+                thr_map[i] = t;
+                continue;
+            }
             if (sig < SIG_MIN) { thr_map[i] = 0; blind++; continue; }
             thr_map[i] = black + sig * ratio / 100;
         }
@@ -280,10 +466,23 @@ static int replay(const char *bgpath, char **frames, int nf, int ratio, int minc
 int main(int argc, char **argv) {
     double fps = 100;
     int expo = -1, gain = 16, ratio = 65, minc = 40, nmax = 0, o;
-    const char *save = NULL, *wdir = NULL, *replay_bg = NULL, *peer = NULL;
+    const char *save = NULL, *wdir = NULL, *replay_bg = NULL, *peer = NULL, *tty = NULL;
+    int baud = 3000000;
     int nsaved = 0, gline = 17, use_sync = 1;
     uint64_t t_saved = 0;
-    while ((o = getopt(argc, argv, "f:e:g:r:m:b:d:M:R:c:n:s:w:P:vl:Su:")) != -1) switch (o) {
+    int set_r = 0, set_b = 0, set_d = 0, ctrl_port = 0;
+    double sync_off_us = 0;
+    while ((o = getopt(argc, argv, "f:e:g:r:m:b:d:M:R:c:n:s:w:P:vl:Su:Tk:C:t:B:O:W:D:X:Q:")) != -1) switch (o) {
+        case 't': tty = optarg; break;
+        case 'B': baud = atoi(optarg); break;
+        case 'C': ctrl_port = atoi(optarg); break;
+        case 'O': sync_off_us = atof(optarg); break;
+        case 'W': rec_dir = optarg; break;
+        case 'D': if (sscanf(optarg, "%d,%d", &rec_diff, &rec_minpx) < 1) rec_diff = 25; break;
+        case 'X': rec_max = (uint64_t)atoll(optarg) << 20; break;
+        case 'Q': rq_n = atoi(optarg) < 4 ? 4 : atoi(optarg); break;
+        case 'T': tc_mode = 1; break;
+        case 'k': kmax = atoi(optarg); if (kmax < 1) kmax = 1; if (kmax > KMAX) kmax = KMAX; break;
         case 'l': gline = atoi(optarg); break;
         case 'S': use_sync = 0; break;
         case 'u': peer = optarg; break;
@@ -295,17 +494,22 @@ int main(int argc, char **argv) {
         case 'f': fps = atof(optarg); break;
         case 'e': expo = atoi(optarg); break;
         case 'g': gain = atoi(optarg); break;
-        case 'r': ratio = atoi(optarg); break;
+        case 'r': ratio = atoi(optarg); set_r = 1; break;
         case 'm': nmin = atoi(optarg); break;
-        case 'b': black = atoi(optarg); break;
-        case 'd': dark_max = atof(optarg); break;
+        case 'b': black = atoi(optarg); set_b = 1; break;
+        case 'd': dark_max = atof(optarg); set_d = 1; break;
         case 'c': minc = atoi(optarg); break;
         case 'n': nmax = atoi(optarg); break;
         case 's': save = optarg; break;
         default:
             fprintf(stderr, "usage: %s [-f fps] [-e exposure_lines] [-g gain] [-r percent] [-m min_px] "
-                            "[-b black] [-d dark_max] [-M max_px] [-R round_min] [-c spot_contrast] [-n frames] [-s bg.pgm] [-w dir] [-l gpio_line] [-S] [-u host:port]\n", argv[0]);
+                            "[-b black] [-d dark_max] [-M max_px] [-R round_min] [-c spot_contrast] [-n frames] [-s bg.pgm] [-w dir] [-l gpio_line] [-S] [-u host:port] [-t tty] [-B baud] [-O sync_offset_us] [-T] [-k K] [-C port] [-W dir] [-D diff,min_px] [-X MB] [-Q frames]\n", argv[0]);
             return 1;
+    }
+    if (tc_mode) {                     // track.c's defaults, unless given explicitly
+        if (!set_r) ratio = 50;
+        if (!set_b) black = 0;
+        if (!set_d) dark_max = 0.7f;
     }
     if (replay_bg) return replay(replay_bg, argv + optind, argc - optind, ratio, minc);
     int vblank = (int)lround(1e6 / fps / LINE_US - 0.95) - H;
@@ -323,6 +527,7 @@ int main(int argc, char **argv) {
     if (use_sync) {
         int vb_min = expo + 30 - H < VBLANK_MIN ? VBLANK_MIN : expo + 30 - H;
         if (fs_init(&fsy, fps, 10, H, vblank, vb_min) < 0) { fprintf(stderr, "fps must be a multiple of 10 for the sync (or -S)\n"); return 1; }
+        fsy.off += sync_off_us * 1e3;           // -O: shifted target (ns)
         int cfd = open("/dev/gpiochip0", O_RDWR);
         struct gpio_v2_line_request req = {.num_lines = 1, .event_buffer_size = 64};
         req.offsets[0] = gline;
@@ -349,6 +554,33 @@ int main(int argc, char **argv) {
         if ((ufd = socket(AF_INET, SOCK_DGRAM, 0)) < 0) die("socket");
     }
 
+    int tfd = tty ? open_tty(tty, baud) : -1;
+
+    pthread_t rec_thread;
+    if (rec_dir) {                       // -W: queue + writer thread
+        if (mkdir(rec_dir, 0755) < 0 && errno != EEXIST) die(rec_dir);
+        rq = calloc(rq_n, sizeof *rq);
+        if (!rq) die("record queue");
+        for (int i = 0; i < rq_n; i++)
+            if (!(rq[i].img = malloc(FS))) die("record queue");
+            else memset(rq[i].img, 0, FS);   // touch it now: no page faults in the frame loop
+        char ip[600];
+        snprintf(ip, sizeof ip, "%s/index.txt", rec_dir);
+        if (!(rec_index = fopen(ip, "a"))) die(ip);
+        fprintf(rec_index, "# file changed_px background seq ts_us obj_u obj_v obj_px mode spot_u spot_v spot_status "
+                           "proc_us locked edge_rt_us m e_us [k u v px ...]\n");
+        if (pthread_create(&rec_thread, NULL, rec_writer, NULL) != 0) die("record thread");
+    }
+
+    // Control: -C port listens for UDP commands; "bg" learns the background again (follow3d.py
+    // sends it to both cameras after the galvo zero, with the laser parked and the scene empty).
+    int cfd_ctrl = -1;
+    if (ctrl_port > 0) {
+        struct sockaddr_in ca = {.sin_family = AF_INET, .sin_port = htons(ctrl_port), .sin_addr.s_addr = htonl(INADDR_ANY)};
+        if ((cfd_ctrl = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0)) < 0 || bind(cfd_ctrl, (struct sockaddr *)&ca, sizeof ca) < 0)
+            die("control port (-C)");
+    }
+
     if (mlockall(MCL_CURRENT | MCL_FUTURE) < 0) perror("mlockall (sudo for real-time)");
     struct sched_param sp = {.sched_priority = 50};
     if (sched_setscheduler(0, SCHED_FIFO, &sp) < 0) { /* fine without sudo, just less precise */ }
@@ -366,6 +598,11 @@ int main(int argc, char **argv) {
     set_ctrl(sd, V4L2_CID_VBLANK, vblank, "vblank");
     set_ctrl(sd, V4L2_CID_EXPOSURE, expo, "exposure");
     set_ctrl(sd, V4L2_CID_ANALOGUE_GAIN, gain, "gain");
+    // Orientation as libcamera (rpicam-*) leaves it, which is what the stereo/galvo calibration was
+    // recorded with. The driver's default after a boot is flip = 1/1, i.e. the image turned 180 deg;
+    // the flips then stay wherever the last program put them, so set them every time.
+    set_ctrl(sd, V4L2_CID_HFLIP, 0, "hflip");
+    set_ctrl(sd, V4L2_CID_VFLIP, 0, "vflip");
 
     struct v4l2_requestbuffers rb = {.count = NBUF, .type = V4L2_BUF_TYPE_VIDEO_CAPTURE, .memory = V4L2_MEMORY_MMAP};
     if (ioctl(fd, VIDIOC_REQBUFS, &rb) < 0) die("reqbufs");
@@ -385,21 +622,44 @@ int main(int argc, char **argv) {
     printf("# 640x400 @ %.2f fps, exposure %d lines (%.2f ms), gain %d, dark below black %d + %d%% of background, "
            "min %d px\n", 1e6 / ((vts + 0.95) * LINE_US), expo, expo * LINE_US / 1000, gain, black, ratio, nmin);
     printf("# learning the background for %.1f s: keep the object out of view\n", CALIB * CALIB_STEP / fps);
-    printf("# frame sync: %s\n", use_sync ? "locking to the pulse on GPIO line" : "off (free-running)");
+    printf("# detector: %s\n", tc_mode ? "track.c (-T): no shape check, dark-pixel centroid" : "aimcam (shape checks)");
+    printf("# frame sync: %s", use_sync ? "locking to the pulse on GPIO line" : "off (free-running)");
+    if (use_sync && sync_off_us != 0) printf(", target shifted %+.0f us (-O)", sync_off_us);
+    printf("\n");
     if (peer) printf("# sending frame lines to %s (UDP)\n", peer);
+    if (tty) printf("# sending frame lines over %s at %d baud\n", tty, baud);
+    if (rec_dir) printf("# recording frames with >= %d px changed by > %d from the background to %s "
+                        "(queue %d frames, cap %llu MB)\n", rec_minpx, rec_diff, rec_dir, rq_n,
+                        (unsigned long long)(rec_max >> 20));
+    if (cfd_ctrl >= 0) printf("# listening for commands on UDP port %d (\"bg\" = learn the background again)\n", ctrl_port);
     fflush(stdout);
 
     static uint8_t img[FS];
     int calib = CALIB * CALIB_STEP, n = 0, last_locked = -1;
     while (!stop && (nmax == 0 || n < nmax)) {
-        struct pollfd pf[2] = {{.fd = fd, .events = POLLIN}, {.fd = gfd, .events = POLLIN}};
-        int pr = poll(pf, 2, 1000);
+        struct pollfd pf[3] = {{.fd = fd, .events = POLLIN}, {.fd = gfd, .events = POLLIN}, {.fd = cfd_ctrl, .events = POLLIN}};
+        int pr = poll(pf, 3, 1000);
         if (pr < 0 && errno == EINTR) continue;
         if (pr <= 0) { fprintf(stderr, "no frame for 1 s, stream hung\n"); break; }
         if (gfd >= 0 && (pf[1].revents & POLLIN)) {    // edges first, so a frame next to an edge sees it
             struct gpio_v2_line_event ev[16];
             ssize_t r = read(gfd, ev, sizeof ev);
             for (int i = 0; r > 0 && i < (int)(r / sizeof ev[0]); i++) fs_edge(&fsy, (int64_t)ev[i].timestamp_ns);
+        }
+        if (cfd_ctrl >= 0 && (pf[2].revents & POLLIN)) {
+            char cmd[32];
+            ssize_t r;
+            while ((r = recv(cfd_ctrl, cmd, sizeof cmd - 1, 0)) > 0) {
+                cmd[r] = 0;
+                if (!strncmp(cmd, "bg", 2)) {
+                    calib = CALIB * CALIB_STEP;
+                    memset(bg_sum, 0, sizeof bg_sum);
+                    have = 0;
+                    printf("# learning the background again (command) for %.1f s: keep the object out of view\n",
+                           CALIB * CALIB_STEP / fps);
+                    fflush(stdout);
+                }
+            }
         }
         if (!(pf[0].revents & POLLIN)) continue;
         struct v4l2_buffer b = {.type = rb.type, .memory = rb.memory};
@@ -425,6 +685,7 @@ int main(int argc, char **argv) {
             if (calib % CALIB_STEP == 0) for (int i = 0; i < FS; i++) bg_sum[i] += img[i];
             if (--calib == 0) {
                 make_thresholds(ratio);
+                if (rec_dir) rec_push(1, seq, 0, bg_img, NULL);
                 if (save) {
                     FILE *p = fopen(save, "wb");
                     if (p) { fprintf(p, "P5 %d %d 255\n", W, H); fwrite(thr_map, FS, 1, p); fclose(p); }
@@ -450,19 +711,60 @@ int main(int argc, char **argv) {
                 if (p) { fprintf(p, "P5 %d %d 255\n", W, H); fwrite(img, FS, 1, p); fclose(p); nsaved++; t_saved = t0; }
             }
         }
-        char line[200];
-        int len = snprintf(line, sizeof line, "%u %llu %.2f %.2f %u %d %.3f %.3f %d %d %d %lld %d %.2f\n", seq,
+        char line[400];
+        int len = snprintf(line, sizeof line, "%u %llu %.2f %.2f %u %d %.3f %.3f %d %d %d %lld %d %.2f", seq,
                            (unsigned long long)ts, cx, cy, npx, mode, s.u, s.v, s.status, (int)(now_us() - t0),
                            lab.locked, lab.edge_rt_us, lab.m, lab.e_us);
-        fputs(line, stdout);
-        if (ufd >= 0) sendto(ufd, line, len, MSG_DONTWAIT, (struct sockaddr *)&paddr, plen);
-        if (++n % (int)(2 * fps) == 0 && rej_size + rej_edge + rej_round) {
-            printf("# rejected blobs in the last 2 s: %u too big, %u at the frame edge, %u not round\n",
-                   rej_size, rej_edge, rej_round);
-            rej_size = rej_edge = rej_round = 0;
+        if (kmax > 1) {                  // -k: " k u v px u v px ..." darkest first, 640x400 px
+            len += snprintf(line + len, sizeof line - len, " %d", ntop);
+            for (int i = 0; i < ntop; i++)
+                len += snprintf(line + len, sizeof line - len, " %.2f %.2f %u", blob_u(&top[i]), blob_v(&top[i]), top[i].n);
         }
-        fflush(stdout);
+        len += snprintf(line + len, sizeof line - len, "\n");
+        if (tfd >= 0 && len > 1 && len < (int)sizeof line - 5) {        // serial: line + " *XX\n"
+            char tl[sizeof line];
+            uint8_t x = 0;
+            for (int i = 0; i < len - 1; i++) x ^= (uint8_t)line[i];
+            memcpy(tl, line, len - 1);
+            int tn = len - 1 + snprintf(tl + len - 1, sizeof tl - (len - 1), " *%02x\n", x);
+            if (write(tfd, tl, tn) < 0) { /* buffer full: line dropped */ }
+        }
+        if (ufd >= 0) sendto(ufd, line, len, MSG_DONTWAIT, (struct sockaddr *)&paddr, plen);   // the peer waits for it
+        fputs(line, stdout);
+        fflush(stdout);                  // the frame line is out; recording below doesn't delay it
+        if (rec_dir) {
+            int px = changed_px(img, s.u >= 0 ? s.u : -1, s.v);
+            if (px >= rec_minpx) rec_push(0, seq, px, img, line);
+        }
+        if (++n % (int)(2 * fps) == 0) {
+            if (rej_size + rej_edge + rej_round) {
+                printf("# rejected blobs in the last 2 s: %u too big, %u at the frame edge, %u not round\n",
+                       rej_size, rej_edge, rej_round);
+                rej_size = rej_edge = rej_round = 0;
+            }
+            static uint32_t rep_saved = 0, rep_lost = 0;
+            pthread_mutex_lock(&rq_mu);
+            uint32_t sv = rec_saved, lost = rec_dropped + rec_capped;
+            int queued = rq_count;
+            pthread_mutex_unlock(&rq_mu);
+            if (rec_dir && (sv != rep_saved || lost != rep_lost)) {
+                printf("# recorded %u frames (%u queued), %u dropped as the queue was full, %u over the -X cap\n",
+                       sv, queued, rec_dropped, rec_capped);
+                rep_saved = sv; rep_lost = lost;
+            }
+            fflush(stdout);
+        }
     }
     ioctl(fd, VIDIOC_STREAMOFF, &type);
+    if (rec_dir) {                       // write out what is queued
+        pthread_mutex_lock(&rq_mu);
+        rq_stop = 1;
+        pthread_cond_signal(&rq_cv);
+        pthread_mutex_unlock(&rq_mu);
+        pthread_join(rec_thread, NULL);
+        printf("# recorded %u frames to %s, %u dropped (queue full), %u over the cap\n", rec_saved, rec_dir,
+               rec_dropped, rec_capped);
+        if (rec_index) fclose(rec_index);
+    }
     return 0;
 }

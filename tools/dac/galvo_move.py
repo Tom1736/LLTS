@@ -81,7 +81,10 @@ class Galvo:
                 self.x, self.y = nx, ny
                 self.dac.refresh_range()
         finally:
-            write_pos(self.x, self.y)
+            self.save()
+
+    def save(self):
+        write_pos(self.x, self.y)
 
     def close(self):
         self.dac.close()

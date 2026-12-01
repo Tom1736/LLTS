@@ -1,0 +1,11 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "frame-picker",
+      "runtimeExecutable": "python",
+      "runtimeArgs": ["-m", "http.server", "8765", "--bind", "127.0.0.1", "--directory", "C:\\Users\\diffr\\AppData\\Local\\Temp\\claude\\d1a9a0a9f5750474\\266b3a56-e847-4e40-bfe8-3ca45d209439\\scratchpad"],
+      "port": 8765
+    }
+  ]
+}
