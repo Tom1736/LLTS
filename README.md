@@ -97,7 +97,14 @@ flowchart LR
 ```
 
 **Every frame**
-1. **Detect** ([`aimcam.c`](tools/track/aimcam.c), on both Pis). The OV9281 at 640×400 and 100 fps, its frames locked to the shared pulse ([`framesync.h`](tools/track/framesync.h)). The detector is [`track.c`](tools/track/track.c)'s (`-T`): a pixel is dark below 50 % of its learned background, and a blob must have at least 300 such pixels. aimcam reports the 5 darkest blobs and the laser spot as one text line per frame.
+1. **Detect** ([`aimcam.c`](tools/track/aimcam.c), on both Pis). The OV9281 at 640×400 and 100 fps, its frames locked to the shared pulse ([`framesync.h`](tools/track/framesync.h)). The detector is [`track.c`](tools/track/track.c)'s rule (`-T`): a pixel is dark below 50 % of its learned background, and a blob must have at least 300 such pixels. Since 2026-12-01 it runs as `-V 2`, which adds:
+   - the background under the parked laser is estimated from the wall around it instead of being switched off;
+   - blobs over 3000 px (hands) are rejected;
+   - a blob next to the laser needs only 150 px;
+   - a second pass finds the very dark ball where it touches a shadow;
+   - a third pass catches a fast ball smeared into a streak.
+
+   [Detection notes](docs/detection-dev.md) explain each change, with the recorded data and the results. aimcam reports the 5 darkest blobs and the laser spot as one text line per frame.
 2. **Send.** The Pi 3B sends its line over the UART with a checksum (`-t`), and over UDP as a backup (`-u`). The Pi 4B uses whichever copy arrives first ([`stereo_pair.py`](tools/track/stereo_pair.py)). Frames are paired by their sync label: frame *m* after the same pulse edge.
 3. **Match** ([`follow3d.py`](tools/track/follow3d.py)). Every A×B blob pair is undistorted and triangulated with the stereo calibration ([`tools/stereo/stereo.py`](tools/stereo/stereo.py)). The object is the pair whose rays meet best, subject to:
    - ray gap ≤ 10 mm and epipolar error ≤ 6 px;

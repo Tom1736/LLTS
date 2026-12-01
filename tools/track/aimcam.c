@@ -54,6 +54,9 @@
 //       background whose threshold is below 15 ignored, blob average below 0.7 of its
 //       thresholds (-d 0.7), no shape check (size, edge, roundness), centroid = mass of the
 //       dark pixels. The bright mask (laser/lamp) stays. -r, -b, -d still override.
+//   -V 1|2  with -T: 2 (default) adds the changes described at V2_* below (filled laser mask,
+//       size cap, laser rule, dark cores, fast-ball streaks = object mode 3); 1 = as before.
+//       -P (replay) prints the blobs of each frame, to compare with tools/track/detect_ref.py.
 //   -v  print every candidate blob and its measurements (# lines)
 //   -P bg.pgm frame.pgm...  no camera: background from bg.pgm, run the detector on the frames
 //   -w dir  save frames for diagnosis as dir/<seq>_<why>.pgm, at most one per 0.3 s and 60
@@ -115,6 +118,7 @@
 typedef struct {
     uint32_t n; uint64_t sx, sy, sp, st, sxx, syy; int64_t sxy; int x0, x1, y0, y1;
     double fn, fsx, fsy, fsxx, fsyy, fsxy;
+    int touch;                    // -V 2: a pixel within V2_SPOT_R of the laser
 } blob_t;
 
 static volatile sig_atomic_t stop;
@@ -162,7 +166,45 @@ static void set_ctrl(int fd, uint32_t id, int32_t val, const char *name) {
 }
 
 static uint8_t thr_map[FS];
+static uint8_t thr2_map[FS], thr3_map[FS];        // -V 2: dark cores, streaks (make_thresholds)
+static const uint8_t *cur_thr = thr_map;          // threshold map of the pass being run (fill, find)
 static uint32_t bg_sum[FS];
+// -T -V 2 (default with -T): track.c's rule plus five changes, worked out on recorded frames
+// (docs/detection-dev.md; tools/track/detect_ref.py is the same in Python):
+//  - fill: the background under the bright mask (the laser where the galvo was parked while the
+//    background was learned) is the mean of the unmasked background within V2_FILL_R, instead
+//    of being switched off: the ball passing there was invisible.
+//  - size cap: blobs over V2_NMAX px (hand, arm, the ball merged with a shadow) are rejected.
+//  - laser: a blob with a pixel within V2_SPOT_R of the laser needs only V2_SPOT_NMIN px (the
+//    spot and its glow cover part of the ball). Laser = the spot, or its brightest point when
+//    the spot finder calls it too big.
+//  - cores: a second pass at V2_CORE_RATIO % of the background finds the very dark ball where
+//    at 50 % it is joined to a soft shadow; added where pass 1 has nothing within V2_MERGE_R.
+//  - streaks: only when passes 1 and 2 find nothing, a third pass at V2_STREAK_RATIO % looks for
+//    a fast ball smeared over its path during the exposure (a capsule ~30 % darker than the
+//    wall): elongated, one ball wide, filling its rectangle. Reported with mode 3.
+// -V 1 is track.c's rule exactly as before.
+static int det_v = 2;
+#define V2_FILL_R 20
+#define V2_NMAX 3000
+#define V2_SPOT_R 30
+#define V2_SPOT_NMIN 150
+#define V2_CORE_RATIO 35
+#define V2_CORE_THR_MIN 10
+#define V2_CORE_NMIN 150
+#define V2_CORE_SPOT_NMIN 75
+#define V2_MERGE_R 15
+#define V2_STREAK_RATIO 80
+#define V2_STREAK_NMIN 300
+#define V2_STREAK_NMAX 4000
+#define V2_STREAK_ELONG 2.0
+#define V2_STREAK_WMIN 18
+#define V2_STREAK_WMAX 40
+#define V2_STREAK_LMAX 100
+#define V2_STREAK_FILL_MIN 0.7
+#define V2_STREAK_FILL_MAX 1.2
+#define V2_STREAK_CONTRAST 6.0
+static double spot_x = -1, spot_y = -1;           // laser in this frame (-V 2), -1 = none
 static uint16_t stamp[FS], cur;
 static int32_t stack[FS];
 static int nmin = 300, nmax_px = 12000, black = 4;
@@ -201,7 +243,11 @@ static blob_t fill(const uint8_t *p, int i) {
     stack[sp++] = i; stamp[i] = cur;
     while (sp) {
         int j = stack[--sp], x = j % W, y = j / W;
-        b.n++; b.sx += x; b.sy += y; b.sp += p[j]; b.st += thr_map[j];
+        b.n++; b.sx += x; b.sy += y; b.sp += p[j]; b.st += cur_thr[j];
+        if (spot_x >= 0 && !b.touch) {
+            double dx = x - spot_x, dy = y - spot_y;
+            b.touch = dx * dx + dy * dy <= (double)V2_SPOT_R * V2_SPOT_R;
+        }
         b.sxx += (uint64_t)x * x; b.syy += (uint64_t)y * y; b.sxy += (int64_t)x * y;
         if (x < b.x0) b.x0 = x;
         if (x > b.x1) b.x1 = x;
@@ -210,7 +256,7 @@ static blob_t fill(const uint8_t *p, int i) {
         if (rstamp[y] != blob_id) { rstamp[y] = blob_id; rmin[y] = rmax[y] = x; }
         else if (x < rmin[y]) rmin[y] = x;
         else if (x > rmax[y]) rmax[y] = x;
-#define PUSH(k) if (stamp[k] != cur && p[k] < thr_map[k]) { stamp[k] = cur; stack[sp++] = k; }
+#define PUSH(k) if (stamp[k] != cur && p[k] < cur_thr[k]) { stamp[k] = cur; stack[sp++] = k; }
         if (x > 0) PUSH(j - 1)
         if (x < W - 1) PUSH(j + 1)
         if (y > 0) PUSH(j - W)
@@ -279,10 +325,110 @@ static float blob_v(const blob_t *b) { return tc_mode ? (float)b->sy / b->n : b-
 
 static int have;                 // track(): an object was found in the last frame
 
+// -V 2 detections of one frame, darkest first: (u, v, px, darkness, pass 1/2/3)
+typedef struct { double u, v; uint32_t n; int64_t dk; int kind; } det_t;
+#define NDET 256
+static det_t dets[NDET];
+static int ndet;
+
+static void det_add(double u, double v, uint32_t n, int64_t dk, int kind) {
+    if (ndet < NDET) dets[ndet++] = (det_t){u, v, n, dk, kind};
+}
+
+// One whole-frame pass over the threshold map `map`: blobs of at least nmin px (spot_nmin if
+// they touch the laser), at most nmax, averaging below dark_max of their thresholds.
+static void v2_pass(const uint8_t *p, const uint8_t *map, int nmin_, int spot_nmin, int kind, int merge) {
+    int first = ndet;
+    cur_thr = map;
+    if (++cur == 0) { memset(stamp, 0, sizeof stamp); cur = 1; }
+    for (int y = 0; y < H; y++)
+        for (int xs = 0; xs < W; xs += 32) {
+            const uint8_t *pr = p + y * W, *tr = map + y * W;
+            uint8_t any = 0;
+            for (int x = xs; x < xs + 32; x++) any |= pr[x] < tr[x];
+            if (!any) continue;
+            for (int i = y * W + xs; i < y * W + xs + 32; i++) {
+                if (p[i] >= map[i] || stamp[i] == cur) continue;
+                blob_t b = fill(p, i);
+                uint32_t need = (uint32_t)(b.touch ? spot_nmin : nmin_);
+                if (b.n < need || b.n > V2_NMAX) continue;
+                if ((double)b.sp >= (double)b.st * (double)dark_max) continue;
+                double u = (double)b.sx / b.n, v = (double)b.sy / b.n;
+                if (merge) {                 // pass 2: only where pass 1 found nothing
+                    int near = 0;
+                    for (int k = 0; k < first && !near; k++)
+                        if (dets[k].kind == 1) {
+                            double du = u - dets[k].u, dv = v - dets[k].v;
+                            near = du * du + dv * dv <= (double)V2_MERGE_R * V2_MERGE_R;
+                        }
+                    if (near) continue;
+                }
+                det_add(u, v, b.n, darkness(&b), kind);
+            }
+        }
+    cur_thr = thr_map;
+}
+
+// Pass 3: a fast ball smeared over its path. Pixels below thr3_map; a blob must be elongated,
+// one ball wide, not longer than V2_STREAK_LMAX, fill the rectangle with its second moments
+// (side = sqrt(12 * variance)) and average V2_STREAK_CONTRAST grey levels below its thresholds.
+static void v2_streaks(const uint8_t *p) {
+    cur_thr = thr3_map;
+    double sx_ = spot_x;
+    spot_x = -1;                         // no laser rule here
+    if (++cur == 0) { memset(stamp, 0, sizeof stamp); cur = 1; }
+    for (int y = 0; y < H; y++)
+        for (int xs = 0; xs < W; xs += 32) {
+            const uint8_t *pr = p + y * W, *tr = thr3_map + y * W;
+            uint8_t any = 0;
+            for (int x = xs; x < xs + 32; x++) any |= pr[x] < tr[x];
+            if (!any) continue;
+            for (int i = y * W + xs; i < y * W + xs + 32; i++) {
+                if (p[i] >= thr3_map[i] || stamp[i] == cur) continue;
+                blob_t b = fill(p, i);
+                if (b.n < V2_STREAK_NMIN || b.n > V2_STREAK_NMAX) continue;
+                double n = b.n, mx = b.sx / n, my = b.sy / n;
+                double cxx = b.sxx / n - mx * mx, cyy = b.syy / n - my * my, cxy = b.sxy / n - mx * my;
+                double h = sqrt((cxx - cyy) * (cxx - cyy) / 4 + cxy * cxy);
+                double l1 = (cxx + cyy) / 2 + h, l2 = (cxx + cyy) / 2 - h;
+                if (l2 <= 0) continue;
+                double L = sqrt(12 * l1), Wd = sqrt(12 * l2), fillr = n / (L * Wd);
+                double contrast = (double)darkness(&b) / n;
+                if (L / Wd < V2_STREAK_ELONG || Wd < V2_STREAK_WMIN || Wd > V2_STREAK_WMAX || L > V2_STREAK_LMAX ||
+                    fillr < V2_STREAK_FILL_MIN || fillr > V2_STREAK_FILL_MAX || contrast < V2_STREAK_CONTRAST)
+                    continue;
+                det_add(mx, my, b.n, darkness(&b), 3);
+            }
+        }
+    spot_x = sx_;
+    cur_thr = thr_map;
+}
+
+static void v2_detect(const uint8_t *p) {
+    ndet = 0;
+    v2_pass(p, thr_map, nmin, V2_SPOT_NMIN, 1, 0);
+    v2_pass(p, thr2_map, V2_CORE_NMIN, V2_CORE_SPOT_NMIN, 2, 1);
+    if (!ndet) v2_streaks(p);
+    for (int i = 1; i < ndet; i++) {     // darkest first, stable
+        det_t d = dets[i];
+        int j = i;
+        while (j > 0 && dets[j - 1].dk < d.dk) { dets[j] = dets[j - 1]; j--; }
+        dets[j] = d;
+    }
+}
+
 static int track(const uint8_t *p, float *cx, float *cy, uint32_t *n) {
     static float lx, ly;
     blob_t b = {0};
     int mode = 0;
+    if (tc_mode && det_v >= 2) {
+        v2_detect(p);
+        ntop = 0;
+        if (!ndet) { have = 0; *cx = *cy = -1; *n = 0; return 0; }
+        *cx = dets[0].u; *cy = dets[0].v; *n = dets[0].n;
+        have = 1;
+        return dets[0].kind == 3 ? 3 : 2;
+    }
     if (++cur == 0) { memset(stamp, 0, sizeof stamp); cur = 1; }
     ntop = 0;
     if (have && kmax == 1) {           // -k > 1: always the whole frame, so every candidate is seen
@@ -308,6 +454,7 @@ static int track(const uint8_t *p, float *cx, float *cy, uint32_t *n) {
 // mean the thresholds come from), so  aimcam -T -P dir/bg_X.pgm dir/*.pgm  replays the detector.
 #define REC_SPOT_R 36
 static uint8_t bg_img[FS], rec_lo[FS], rec_hi[FS];
+static uint8_t near_map[FS];                      // within MASK_R of a bright background pixel
 static int rec_diff = 25, rec_minpx = 300;
 
 typedef struct { int kind; uint32_t seq; int px; char line[400]; uint8_t *img; } rec_t;   // kind 1 = background
@@ -411,6 +558,7 @@ static void make_thresholds(int ratio) {
             int i = y * W + x, bg = bg_sum[i] / CALIB, sig = bg - black, near = 0;
             for (int yy = y - MASK_R; yy <= y + MASK_R && !near; yy++)
                 if (yy >= 0 && yy < H) near = rowmax[yy * W + x];
+            near_map[i] = near;
             bg_img[i] = bg;                                  // -W: background image and change limits
             rec_lo[i] = near ? 0 : bg > rec_diff ? bg - rec_diff : 0;
             rec_hi[i] = near ? 255 : bg + rec_diff < 255 ? bg + rec_diff : 255;
@@ -424,8 +572,69 @@ static void make_thresholds(int ratio) {
             if (sig < SIG_MIN) { thr_map[i] = 0; blind++; continue; }
             thr_map[i] = black + sig * ratio / 100;
         }
+    if (tc_mode && det_v >= 2) {          // -V 2: fill the bright mask, three threshold maps
+        static int64_t s_bg[(H + 1) * (W + 1)], s_n[(H + 1) * (W + 1)];
+        const int SW = W + 1;
+        for (int i = 0; i < SW; i++) s_bg[i] = s_n[i] = 0;
+        for (int y = 0; y < H; y++) {    // integral images of the unmasked background and its count
+            int64_t rb = 0, rn = 0;
+            s_bg[(y + 1) * SW] = s_n[(y + 1) * SW] = 0;
+            for (int x = 0; x < W; x++) {
+                int i = y * W + x, valid = !near_map[i];
+                rb += valid ? (int64_t)(bg_sum[i] / CALIB) : 0;
+                rn += valid;
+                s_bg[(y + 1) * SW + x + 1] = s_bg[y * SW + x + 1] + rb;
+                s_n[(y + 1) * SW + x + 1] = s_n[y * SW + x + 1] + rn;
+            }
+        }
+        blind = 0;
+        int filled = 0;
+        for (int y = 0; y < H; y++)
+            for (int x = 0; x < W; x++) {
+                int i = y * W + x, bg = bg_sum[i] / CALIB, off = 0;
+                if (near_map[i]) {
+                    int y0 = y - V2_FILL_R < 0 ? 0 : y - V2_FILL_R, y1 = y + V2_FILL_R + 1 > H ? H : y + V2_FILL_R + 1;
+                    int x0 = x - V2_FILL_R < 0 ? 0 : x - V2_FILL_R, x1 = x + V2_FILL_R + 1 > W ? W : x + V2_FILL_R + 1;
+                    int64_t n = s_n[y1 * SW + x1] - s_n[y0 * SW + x1] - s_n[y1 * SW + x0] + s_n[y0 * SW + x0];
+                    int64_t t = s_bg[y1 * SW + x1] - s_bg[y0 * SW + x1] - s_bg[y1 * SW + x0] + s_bg[y0 * SW + x0];
+                    if (n > 0) { bg = (int)((t + n / 2) / n); filled++; }
+                    else off = 1;
+                }
+                int t1 = bg * ratio / 100, t2 = bg * V2_CORE_RATIO / 100;
+                thr_map[i] = off || t1 < TC_THR_MIN ? 0 : t1;
+                thr2_map[i] = off || t2 < V2_CORE_THR_MIN ? 0 : t2;
+                thr3_map[i] = thr_map[i] ? bg * V2_STREAK_RATIO / 100 : 0;
+                blind += !thr_map[i];
+            }
+        printf("# background learned: %d px (%.1f%%) too dark, %d px under the laser filled from the wall around "
+               "them (-V 2)\n", blind, 100.0 * blind / FS, filled);
+        return;
+    }
     printf("# background learned: %d px (%.1f%%) too dark, %d px masked as bright (laser/lamp)\n",
            blind, 100.0 * blind / FS, masked);
+}
+
+// " k u v px u v px ..." of the current frame's blobs (darkest first, at most kmax), 640x400 px
+static int blobs_str(char *s, int size) {
+    int len = 0;
+    if (tc_mode && det_v >= 2) {
+        int k = ndet < kmax ? ndet : kmax;
+        len += snprintf(s + len, size - len, " %d", k);
+        for (int i = 0; i < k; i++) len += snprintf(s + len, size - len, " %.2f %.2f %u", dets[i].u, dets[i].v, dets[i].n);
+        return len;
+    }
+    len += snprintf(s + len, size - len, " %d", ntop);
+    for (int i = 0; i < ntop; i++)
+        len += snprintf(s + len, size - len, " %.2f %.2f %u", blob_u(&top[i]), blob_v(&top[i]), top[i].n);
+    return len;
+}
+
+// The laser position the -V 2 rule uses: the spot, or its brightest point when it is too big.
+static void set_spot(const spot_t *s) {
+    spot_x = spot_y = -1;
+    if (!tc_mode || det_v < 2) return;
+    if (s->status == SPOT_OK) { spot_x = s->u; spot_y = s->v; }
+    else if (s->status == SPOT_TOO_BIG) { spot_x = s->px; spot_y = s->py; }
 }
 
 static int load_pgm(const char *path, uint8_t *dst) {
@@ -441,7 +650,10 @@ static int load_pgm(const char *path, uint8_t *dst) {
     return 0;
 }
 
-// -P: learn the background from one saved frame, then run the detector on saved frames.
+// -P: learn the background from one saved frame (a bg_*.pgm of a -W recording), then run the
+// detector on saved frames, each on its own (no tracking window). One line per frame:
+//   <file> mode <m> obj <u> <v> <px> spot <u> <v> <status> blobs <k> <u> <v> <px> ...
+// (blobs as on the frame line; -k sets how many).
 static int replay(const char *bgpath, char **frames, int nf, int ratio, int minc) {
     static uint8_t img[FS];
     if (load_pgm(bgpath, img) < 0) return 1;
@@ -449,16 +661,18 @@ static int replay(const char *bgpath, char **frames, int nf, int ratio, int minc
     make_thresholds(ratio);
     for (int k = 0; k < nf; k++) {
         if (load_pgm(frames[k], img) < 0) continue;
-        printf("# %s\n", frames[k]);
-        if (++cur == 0) { memset(stamp, 0, sizeof stamp); cur = 1; }
         rej_size = rej_edge = rej_round = 0;
-        blob_t b;
-        int found = find(img, 0, 0, W, H, &b);
         spot_t s;
         spot_find(img, W, H, W, minc, &s);
-        if (found) printf("object %.1f %.1f (%u dark px, %.0f filled)", b.fsx / b.fn, b.fsy / b.fn, b.n, b.fn);
-        else printf("no object (rejected: %u too big, %u edge, %u shape)", rej_size, rej_edge, rej_round);
-        printf("   spot %.1f %.1f status %d area %d\n", s.u, s.v, s.status, s.area);
+        set_spot(&s);
+        have = 0;
+        float cx, cy;
+        uint32_t npx;
+        int mode = track(img, &cx, &cy, &npx);
+        char bl[400];
+        blobs_str(bl, sizeof bl);
+        printf("%s mode %d obj %.2f %.2f %u spot %.3f %.3f %d blobs%s\n", frames[k], mode, cx, cy, npx, s.u, s.v,
+               s.status, bl);
     }
     return 0;
 }
@@ -472,7 +686,8 @@ int main(int argc, char **argv) {
     uint64_t t_saved = 0;
     int set_r = 0, set_b = 0, set_d = 0, ctrl_port = 0;
     double sync_off_us = 0;
-    while ((o = getopt(argc, argv, "f:e:g:r:m:b:d:M:R:c:n:s:w:P:vl:Su:Tk:C:t:B:O:W:D:X:Q:")) != -1) switch (o) {
+    while ((o = getopt(argc, argv, "f:e:g:r:m:b:d:M:R:c:n:s:w:P:vl:Su:Tk:C:t:B:O:W:D:X:Q:V:")) != -1) switch (o) {
+        case 'V': det_v = atoi(optarg); break;
         case 't': tty = optarg; break;
         case 'B': baud = atoi(optarg); break;
         case 'C': ctrl_port = atoi(optarg); break;
@@ -503,7 +718,7 @@ int main(int argc, char **argv) {
         case 's': save = optarg; break;
         default:
             fprintf(stderr, "usage: %s [-f fps] [-e exposure_lines] [-g gain] [-r percent] [-m min_px] "
-                            "[-b black] [-d dark_max] [-M max_px] [-R round_min] [-c spot_contrast] [-n frames] [-s bg.pgm] [-w dir] [-l gpio_line] [-S] [-u host:port] [-t tty] [-B baud] [-O sync_offset_us] [-T] [-k K] [-C port] [-W dir] [-D diff,min_px] [-X MB] [-Q frames]\n", argv[0]);
+                            "[-b black] [-d dark_max] [-M max_px] [-R round_min] [-c spot_contrast] [-n frames] [-s bg.pgm] [-w dir] [-l gpio_line] [-S] [-u host:port] [-t tty] [-B baud] [-O sync_offset_us] [-T] [-k K] [-C port] [-W dir] [-D diff,min_px] [-X MB] [-Q frames] [-V 1|2]\n", argv[0]);
             return 1;
     }
     if (tc_mode) {                     // track.c's defaults, unless given explicitly
@@ -622,7 +837,9 @@ int main(int argc, char **argv) {
     printf("# 640x400 @ %.2f fps, exposure %d lines (%.2f ms), gain %d, dark below black %d + %d%% of background, "
            "min %d px\n", 1e6 / ((vts + 0.95) * LINE_US), expo, expo * LINE_US / 1000, gain, black, ratio, nmin);
     printf("# learning the background for %.1f s: keep the object out of view\n", CALIB * CALIB_STEP / fps);
-    printf("# detector: %s\n", tc_mode ? "track.c (-T): no shape check, dark-pixel centroid" : "aimcam (shape checks)");
+    printf("# detector: %s\n", !tc_mode ? "aimcam (shape checks)"
+                                 : det_v >= 2 ? "track.c (-T) -V 2: + filled laser mask, size cap, laser rule, dark cores, streaks"
+                                              : "track.c (-T) -V 1: no shape check, dark-pixel centroid");
     printf("# frame sync: %s", use_sync ? "locking to the pulse on GPIO line" : "off (free-running)");
     if (use_sync && sync_off_us != 0) printf(", target shifted %+.0f us (-O)", sync_off_us);
     printf("\n");
@@ -698,9 +915,10 @@ int main(int argc, char **argv) {
         float cx, cy;
         uint32_t npx;
         uint32_t rej0 = rej_size + rej_edge + rej_round;
-        int mode = track(img, &cx, &cy, &npx);
         spot_t s;
-        spot_find(img, W, H, W, minc, &s);
+        spot_find(img, W, H, W, minc, &s);   // first: -V 2 uses the laser position
+        set_spot(&s);
+        int mode = track(img, &cx, &cy, &npx);
         if (wdir && nsaved < 60 && t0 - t_saved > 300000) {
             const char *why = s.status == SPOT_TOO_BIG ? "bigspot"
                             : !mode && rej_size + rej_edge + rej_round > rej0 ? "rejected" : NULL;
@@ -715,11 +933,7 @@ int main(int argc, char **argv) {
         int len = snprintf(line, sizeof line, "%u %llu %.2f %.2f %u %d %.3f %.3f %d %d %d %lld %d %.2f", seq,
                            (unsigned long long)ts, cx, cy, npx, mode, s.u, s.v, s.status, (int)(now_us() - t0),
                            lab.locked, lab.edge_rt_us, lab.m, lab.e_us);
-        if (kmax > 1) {                  // -k: " k u v px u v px ..." darkest first, 640x400 px
-            len += snprintf(line + len, sizeof line - len, " %d", ntop);
-            for (int i = 0; i < ntop; i++)
-                len += snprintf(line + len, sizeof line - len, " %.2f %.2f %u", blob_u(&top[i]), blob_v(&top[i]), top[i].n);
-        }
+        if (kmax > 1) len += blobs_str(line + len, sizeof line - len);   // -k: " k u v px ..." darkest first
         len += snprintf(line + len, sizeof line - len, "\n");
         if (tfd >= 0 && len > 1 && len < (int)sizeof line - 5) {        // serial: line + " *XX\n"
             char tl[sizeof line];
@@ -733,7 +947,10 @@ int main(int argc, char **argv) {
         fputs(line, stdout);
         fflush(stdout);                  // the frame line is out; recording below doesn't delay it
         if (rec_dir) {
-            int px = changed_px(img, s.u >= 0 ? s.u : -1, s.v);
+            // the spot's surroundings don't count; also when the spot finder called it too big
+            float eu = s.status == SPOT_OK ? s.u : s.status == SPOT_TOO_BIG ? s.px : -1;
+            float ev = s.status == SPOT_OK ? s.v : s.py;
+            int px = changed_px(img, eu, ev);
             if (px >= rec_minpx) rec_push(0, seq, px, img, line);
         }
         if (++n % (int)(2 * fps) == 0) {

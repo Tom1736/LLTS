@@ -29,6 +29,7 @@ typedef struct {
     int peak, bg;      // brightest pixel near the candidate, background median
     int area, sat;     // pixels above the level, pixels at 255
     int status;        // SPOT_OK, SPOT_NONE, SPOT_TOO_BIG
+    int px, py;        // the candidate (top-left pixel of the brightest 2x2 sum), also when too big
 } spot_t;
 
 static inline int spot_bg(const uint8_t *p, int w, int h, int stride) {
@@ -62,6 +63,8 @@ static inline int spot_find(const uint8_t *p, int w, int h, int stride, int min_
             }
         }
     }
+    s->px = cx;
+    s->py = cy;
     int x0 = cx - SPOT_WIN, x1 = cx + SPOT_WIN + 1, y0 = cy - SPOT_WIN, y1 = cy + SPOT_WIN + 1;
     if (x0 < 0) x0 = 0;
     if (y0 < 0) y0 = 0;
