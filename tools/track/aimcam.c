@@ -17,15 +17,25 @@
 //   saturated; its centroid is still the centre of the saturated disc. Keep the gain low: at
 //   gain 48 and 9.6 ms the lamp-lit part of the wall saturates and the spot disappears in it.
 //
+// Frame sync (framesync.h): frames are locked to the 10 Hz reference pulse on GPIO17 (-l), so
+//   the cameras of both Pis expose at the same moments (+-10 us). Without a pulse the camera
+//   free-runs and the sync fields read 0 -1 -1 nan. -S turns the lock off.
+//
 // Output on stdout, one line per frame after the background is learned (# lines are comments):
-//   seq ts_us obj_u obj_v obj_px mode spot_u spot_v spot_status proc_us
+//   seq ts_us obj_u obj_v obj_px mode spot_u spot_v spot_status proc_us locked edge_rt_us m e_us
 //   ts_us   V4L2 timestamp (frame start), CLOCK_MONOTONIC us
 //   obj_*   centroid and size of the dark object in 640x400 px, -1 -1 0 if none
 //   mode    0 = no object, 1 = found near the last position, 2 = found by full-frame search
 //   spot_*  laser spot in 640x400 px (-1 -1 if none), status as in spot.h
+//   locked, edge_rt_us, m: frame m (0..9 at 100 fps) after the reference edge at CLOCK_REALTIME
+//           edge_rt_us; the same physical frame has the same m on both Pis and edge times within
+//           a few ms (NTP). e_us = phase error of this frame.
+// -u host:port also sends every frame line (and nothing else) as one UDP datagram, e.g. from the
+//   Pi 3B to the Pi 4B, where follow.py --peer pairs them with its own frames.
 //
 // usage: aimcam [-f fps] [-e exposure_lines] [-g gain] [-r percent] [-m min_px] [-b black]
 //               [-d dark_max] [-M max_px] [-R round_min] [-c spot_contrast] [-n frames] [-s bg.pgm] [-w dir]
+//               [-l gpio_line] [-S] [-u host:port]
 //   -d  the blob must average below this fraction of its thresholds (above black), default
 //       0.85; lower rejects more shadows, but the apple under the lamp light is only ~0.8
 //   -M  largest blob, px (default 12000; the apple at 0.5 m is ~4000 px at 640x400)
@@ -38,7 +48,10 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <getopt.h>
+#include <linux/gpio.h>
 #include <linux/media-bus-format.h>
+#include <netdb.h>
+#include <sys/socket.h>
 #include <linux/v4l2-subdev.h>
 #include <linux/videodev2.h>
 #include <math.h>
@@ -58,6 +71,7 @@
 // on the wall and needs a larger window than spot.h's default.
 #define SPOT_WIN 24
 #include "spot.h"
+#include "framesync.h"
 
 #define W 640
 #define H 400
@@ -266,10 +280,13 @@ static int replay(const char *bgpath, char **frames, int nf, int ratio, int minc
 int main(int argc, char **argv) {
     double fps = 100;
     int expo = -1, gain = 16, ratio = 65, minc = 40, nmax = 0, o;
-    const char *save = NULL, *wdir = NULL, *replay_bg = NULL;
-    int nsaved = 0;
+    const char *save = NULL, *wdir = NULL, *replay_bg = NULL, *peer = NULL;
+    int nsaved = 0, gline = 17, use_sync = 1;
     uint64_t t_saved = 0;
-    while ((o = getopt(argc, argv, "f:e:g:r:m:b:d:M:R:c:n:s:w:P:v")) != -1) switch (o) {
+    while ((o = getopt(argc, argv, "f:e:g:r:m:b:d:M:R:c:n:s:w:P:vl:Su:")) != -1) switch (o) {
+        case 'l': gline = atoi(optarg); break;
+        case 'S': use_sync = 0; break;
+        case 'u': peer = optarg; break;
         case 'P': replay_bg = optarg; break;
         case 'v': verbose = 1; break;
         case 'w': wdir = optarg; break;
@@ -287,15 +304,50 @@ int main(int argc, char **argv) {
         case 's': save = optarg; break;
         default:
             fprintf(stderr, "usage: %s [-f fps] [-e exposure_lines] [-g gain] [-r percent] [-m min_px] "
-                            "[-b black] [-d dark_max] [-M max_px] [-R round_min] [-c spot_contrast] [-n frames] [-s bg.pgm] [-w dir]\n", argv[0]);
+                            "[-b black] [-d dark_max] [-M max_px] [-R round_min] [-c spot_contrast] [-n frames] [-s bg.pgm] [-w dir] [-l gpio_line] [-S] [-u host:port]\n", argv[0]);
             return 1;
     }
     if (replay_bg) return replay(replay_bg, argv + optind, argc - optind, ratio, minc);
     int vblank = (int)lround(1e6 / fps / LINE_US - 0.95) - H;
     if (vblank < VBLANK_MIN) { fprintf(stderr, "fps too high\n"); return 1; }
     int vts = H + vblank;
-    if (expo < 0) expo = vts - 30;
-    if (expo < 1 || expo > vts - 30) { fprintf(stderr, "exposure must be 1..%d lines at this fps\n", vts - 30); return 1; }
+    int slack = use_sync ? FS_SLACK : 0;        // lines the sync loop may shorten a frame by
+    if (expo < 0) expo = vts - 30 - slack;
+    if (expo < 1 || expo > vts - 30 - slack) {
+        fprintf(stderr, "exposure must be 1..%d lines at this fps\n", vts - 30 - slack); return 1;
+    }
+
+    // Frame sync: reference edges on gpiochip0, pulled down so a missing wire reads as no pulse.
+    fsync_t fsy = {0};
+    int gfd = -1;
+    if (use_sync) {
+        int vb_min = expo + 30 - H < VBLANK_MIN ? VBLANK_MIN : expo + 30 - H;
+        if (fs_init(&fsy, fps, 10, H, vblank, vb_min) < 0) { fprintf(stderr, "fps must be a multiple of 10 for the sync (or -S)\n"); return 1; }
+        int cfd = open("/dev/gpiochip0", O_RDWR);
+        struct gpio_v2_line_request req = {.num_lines = 1, .event_buffer_size = 64};
+        req.offsets[0] = gline;
+        snprintf(req.consumer, sizeof req.consumer, "aimcam");
+        req.config.flags = GPIO_V2_LINE_FLAG_INPUT | GPIO_V2_LINE_FLAG_EDGE_RISING | GPIO_V2_LINE_FLAG_BIAS_PULL_DOWN;
+        if (cfd >= 0 && ioctl(cfd, GPIO_V2_GET_LINE_IOCTL, &req) == 0) gfd = req.fd;
+        else { perror("gpio line for the frame sync (running unsynced)"); use_sync = 0; }
+    }
+
+    // Peer: send every frame line as a UDP datagram.
+    int ufd = -1;
+    struct sockaddr_storage paddr;
+    socklen_t plen = 0;
+    if (peer) {
+        char hostbuf[128], *colon;
+        snprintf(hostbuf, sizeof hostbuf, "%s", peer);
+        if (!(colon = strrchr(hostbuf, ':'))) { fprintf(stderr, "-u wants host:port\n"); return 1; }
+        *colon = 0;
+        struct addrinfo hints = {.ai_family = AF_INET, .ai_socktype = SOCK_DGRAM}, *ai;
+        if (getaddrinfo(hostbuf, colon + 1, &hints, &ai) != 0) { fprintf(stderr, "can't resolve %s\n", peer); return 1; }
+        memcpy(&paddr, ai->ai_addr, ai->ai_addrlen);
+        plen = ai->ai_addrlen;
+        freeaddrinfo(ai);
+        if ((ufd = socket(AF_INET, SOCK_DGRAM, 0)) < 0) die("socket");
+    }
 
     if (mlockall(MCL_CURRENT | MCL_FUTURE) < 0) perror("mlockall (sudo for real-time)");
     struct sched_param sp = {.sched_priority = 50};
@@ -333,22 +385,41 @@ int main(int argc, char **argv) {
     printf("# 640x400 @ %.2f fps, exposure %d lines (%.2f ms), gain %d, dark below black %d + %d%% of background, "
            "min %d px\n", 1e6 / ((vts + 0.95) * LINE_US), expo, expo * LINE_US / 1000, gain, black, ratio, nmin);
     printf("# learning the background for %.1f s: keep the object out of view\n", CALIB * CALIB_STEP / fps);
+    printf("# frame sync: %s\n", use_sync ? "locking to the pulse on GPIO line" : "off (free-running)");
+    if (peer) printf("# sending frame lines to %s (UDP)\n", peer);
     fflush(stdout);
 
     static uint8_t img[FS];
-    int calib = CALIB * CALIB_STEP, n = 0;
+    int calib = CALIB * CALIB_STEP, n = 0, last_locked = -1;
     while (!stop && (nmax == 0 || n < nmax)) {
-        struct pollfd pf = {.fd = fd, .events = POLLIN};
-        int pr = poll(&pf, 1, 1000);
+        struct pollfd pf[2] = {{.fd = fd, .events = POLLIN}, {.fd = gfd, .events = POLLIN}};
+        int pr = poll(pf, 2, 1000);
         if (pr < 0 && errno == EINTR) continue;
         if (pr <= 0) { fprintf(stderr, "no frame for 1 s, stream hung\n"); break; }
+        if (gfd >= 0 && (pf[1].revents & POLLIN)) {    // edges first, so a frame next to an edge sees it
+            struct gpio_v2_line_event ev[16];
+            ssize_t r = read(gfd, ev, sizeof ev);
+            for (int i = 0; r > 0 && i < (int)(r / sizeof ev[0]); i++) fs_edge(&fsy, (int64_t)ev[i].timestamp_ns);
+        }
+        if (!(pf[0].revents & POLLIN)) continue;
         struct v4l2_buffer b = {.type = rb.type, .memory = rb.memory};
-        if (ioctl(fd, VIDIOC_DQBUF, &b) < 0) { if (errno == EINTR) continue; die("dqbuf"); }
+        if (ioctl(fd, VIDIOC_DQBUF, &b) < 0) { if (errno == EINTR || errno == EAGAIN) continue; die("dqbuf"); }
         uint64_t t0 = now_us(), ts = b.timestamp.tv_sec * 1000000ull + b.timestamp.tv_usec;
         uint32_t seq = b.sequence;
         if (bpl == W) memcpy(img, map[b.index], FS);
         else for (int y = 0; y < H; y++) memcpy(img + y * W, map[b.index] + y * bpl, W);
         if (ioctl(fd, VIDIOC_QBUF, &b) < 0) die("qbuf");
+        fs_label_t lab = {.edge_rt_us = -1, .m = -1, .e_us = NAN};
+        if (use_sync) {
+            int vb = fs_frame(&fsy, (int64_t)ts * 1000, seq, &lab);
+            if (vb >= 0) set_ctrl(sd, V4L2_CID_VBLANK, vb, "vblank");
+            if (!lab.ref_ok) lab.m = -1;
+            if (lab.locked != last_locked) {
+                printf("# frame sync: %s\n", lab.locked ? "LOCKED" : lab.ref_ok ? "acquiring" : "no reference pulse");
+                fflush(stdout);
+                last_locked = lab.locked;
+            }
+        }
 
         if (calib) {
             if (calib % CALIB_STEP == 0) for (int i = 0; i < FS; i++) bg_sum[i] += img[i];
@@ -358,7 +429,7 @@ int main(int argc, char **argv) {
                     FILE *p = fopen(save, "wb");
                     if (p) { fprintf(p, "P5 %d %d 255\n", W, H); fwrite(thr_map, FS, 1, p); fclose(p); }
                 }
-                printf("# seq ts_us obj_u obj_v obj_px mode spot_u spot_v spot_status proc_us\n");
+                printf("# seq ts_us obj_u obj_v obj_px mode spot_u spot_v spot_status proc_us locked edge_rt_us m e_us\n");
                 fflush(stdout);
             }
             continue;
@@ -379,8 +450,12 @@ int main(int argc, char **argv) {
                 if (p) { fprintf(p, "P5 %d %d 255\n", W, H); fwrite(img, FS, 1, p); fclose(p); nsaved++; t_saved = t0; }
             }
         }
-        printf("%u %llu %.2f %.2f %u %d %.3f %.3f %d %d\n", seq, (unsigned long long)ts, cx, cy, npx, mode,
-               s.u, s.v, s.status, (int)(now_us() - t0));
+        char line[200];
+        int len = snprintf(line, sizeof line, "%u %llu %.2f %.2f %u %d %.3f %.3f %d %d %d %lld %d %.2f\n", seq,
+                           (unsigned long long)ts, cx, cy, npx, mode, s.u, s.v, s.status, (int)(now_us() - t0),
+                           lab.locked, lab.edge_rt_us, lab.m, lab.e_us);
+        fputs(line, stdout);
+        if (ufd >= 0) sendto(ufd, line, len, MSG_DONTWAIT, (struct sockaddr *)&paddr, plen);
         if (++n % (int)(2 * fps) == 0 && rej_size + rej_edge + rej_round) {
             printf("# rejected blobs in the last 2 s: %u too big, %u at the frame edge, %u not round\n",
                    rej_size, rej_edge, rej_round);

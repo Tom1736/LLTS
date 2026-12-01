@@ -19,8 +19,14 @@ first frame that shows the spot.
 The object must be out of view for the first second (aimcam learns the background).
 Laser safety: the beam follows the object, so keep faces out of the area the galvo can reach.
 
+Second camera (--peer PORT): the Pi 3B runs  aimcam -u <Pi 4B>:PORT  and its frame lines are paired
+with this Pi's frames (stereo_pair.py: same reference edge and frame number, both cameras locked
+to the shared pulse). Pairs are logged to --pairs; the aiming still uses this camera only.
+--no-aim: track and pair, but never move the galvo (for tests).
+
 usage: follow.py [--duration S] [--range LO,HI] [--alpha A] [--max-step V] [--log file.csv]
-                 [--G du_dX,du_dY,dv_dX,dv_dY] [-- aimcam options]
+                 [--G du_dX,du_dY,dv_dX,dv_dY] [--peer PORT] [--pairs file.csv] [--no-aim]
+                 [-- aimcam options]
 """
 import argparse
 import bisect
@@ -33,7 +39,8 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "dac"))
-from galvo_move import Galvo  # noqa: E402
+from galvo_move import Galvo, read_pos  # noqa: E402
+from stereo_pair import Pairer, parse_line  # noqa: E402
 
 # Pi 4B camera, wall at 0.5 m, 2026-12-01 (galvo_scan.py, 3x3 at 4.5..5.5 V), in 1280x800 px/V.
 # DAC "X" moves the spot vertically in the image, "Y" horizontally (as wired).
@@ -53,6 +60,9 @@ def main():
     ap.add_argument("--max-step", type=float, default=1.0, help="largest DAC change per frame, V")
     ap.add_argument("--G", default=",".join(str(v / 2) for v in G_FULL), help="px/V in 640x400 px")
     ap.add_argument("--log", default="follow.csv")
+    ap.add_argument("--peer", type=int, default=0, help="UDP port for the second camera's frame lines")
+    ap.add_argument("--pairs", default="pairs.csv")
+    ap.add_argument("--no-aim", action="store_true", help="never move the galvo")
     ap.add_argument("aimcam", nargs="*", help="options passed to aimcam (after --)")
     a = ap.parse_args()
     lo, hi = (float(v) for v in a.range.split(","))
@@ -65,7 +75,23 @@ def main():
     for s in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(s, _exit)
     cam = subprocess.Popen([os.path.join(HERE, "aimcam")] + a.aimcam, stdout=subprocess.PIPE, text=True, bufsize=1)
-    galvo = Galvo()
+    if a.no_aim:
+        class _Hold:                       # galvo stays where it is; nothing is written
+            def __init__(self):
+                self.x, self.y = read_pos()
+
+            def close(self):
+                pass
+        galvo = _Hold()
+    else:
+        galvo = Galvo()
+    pairer = Pairer(a.peer) if a.peer else None
+    plog = None
+    if pairer:
+        plog = open(a.pairs, "w")
+        plog.write("edge_us,m,d_edge_us,seq,ts_us,obj_u,obj_v,obj_px,spot_u,spot_v,spot_status,"
+                   "p_seq,p_obj_u,p_obj_v,p_obj_px,p_spot_u,p_spot_v,p_spot_status,peer_lag_us\n")
+    n_pairs_print, peer_lags = 0, []
     hist_t, hist_xy = [time.monotonic_ns() // 1000], [(galvo.x, galvo.y)]   # DAC history for exposure lookup
     expo_us = 0.0
     off = None
@@ -82,17 +108,26 @@ def main():
                 if m:
                     expo_us = float(m.group(1)) * 1000
                 continue
-            f = line.split()
-            if len(f) != 10:
+            fr = parse_line(line)
+            if fr is None:
                 continue
             now = time.monotonic_ns() // 1000
             if t_start is None:
                 t_start = t_print = now
                 print(f"following; galvo at {galvo.x:.2f} {galvo.y:.2f}; bring the object in", file=sys.stderr)
-            seq, ts = int(f[0]), int(f[1])
-            ou, ov, opx, mode = float(f[2]), float(f[3]), int(f[4]), int(f[5])
-            su, sv, sst, proc = float(f[6]), float(f[7]), int(f[8]), int(f[9])
+            seq, ts = fr["seq"], fr["ts"]
+            ou, ov, opx, mode = fr["ou"], fr["ov"], fr["opx"], fr["mode"]
+            su, sv, sst, proc = fr["su"], fr["sv"], fr["sst"], fr["proc"]
             n += 1
+            if pairer:
+                pairer.poll()
+                for o, p in pairer.add_own(fr):
+                    lag_p = p["recv"] - o["ts"]
+                    peer_lags.append(lag_p)
+                    plog.write(f"{o['edge']},{o['m']},{p['edge'] - o['edge']},{o['seq']},{o['ts']},"
+                               f"{o['ou']:.2f},{o['ov']:.2f},{o['opx']},{o['su']:.3f},{o['sv']:.3f},{o['sst']},"
+                               f"{p['seq']},{p['ou']:.2f},{p['ov']:.2f},{p['opx']},{p['su']:.3f},{p['sv']:.3f},"
+                               f"{p['sst']},{lag_p}\n")
 
             if sst == 0:
                 # DAC in effect while the spot's row was exposed
@@ -112,7 +147,7 @@ def main():
                 if sst == 0:
                     n_both += 1
                     err_sum += ((ou - su) ** 2 + (ov - sv) ** 2) ** 0.5
-            if mode and off is not None:
+            if mode and off is not None and not a.no_aim:
                 eu, ev = ou - off[0], ov - off[1]
                 tx = min(max(inv[0] * eu + inv[1] * ev, lo), hi)
                 ty = min(max(inv[2] * eu + inv[3] * ev, lo), hi)
@@ -136,7 +171,13 @@ def main():
                 obj = f"object {ou:6.1f} {ov:6.1f} ({opx:4d} px)" if mode else "object  -- not seen --     "
                 spot = f"spot {su:6.1f} {sv:6.1f}" if sst == 0 else f"spot   -- ({sst}) --  "
                 miss = f"miss {((ou - su) ** 2 + (ov - sv) ** 2) ** 0.5:5.1f} px" if mode and sst == 0 else ""
-                print(f"{obj}  {spot}  dac {galvo.x:5.2f} {galvo.y:5.2f}  lag {lag / 1000:4.1f} ms  {miss}",
+                pr = ""
+                if pairer:
+                    lags = sorted(peer_lags[-50:])
+                    pr = (f"  | pairs {pairer.n_pairs - n_pairs_print:3d}/0.5s"
+                          + (f", 3B lag {lags[len(lags) // 2] / 1000:4.1f} ms" if lags else ", no 3B frames"))
+                    n_pairs_print = pairer.n_pairs
+                print(f"{obj}  {spot}  dac {galvo.x:5.2f} {galvo.y:5.2f}  lag {lag / 1000:4.1f} ms  {miss}{pr}",
                       file=sys.stderr, flush=True)
             if a.duration and now - t_start > a.duration * 1e6:
                 break
@@ -147,9 +188,17 @@ def main():
         cam.wait()
         galvo.close()
         log.close()
+        if plog:
+            plog.close()
     print(f"{n} frames: object in {n_obj}, spot in {n_spot}, both in {n_both}"
           + (f", mean miss {err_sum / n_both:.1f} px (640x400)" if n_both else "")
           + f"; galvo left at {galvo.x:.2f} {galvo.y:.2f}; log {a.log}", file=sys.stderr)
+    if pairer:
+        lags = sorted(peer_lags)
+        print(f"second camera: {pairer.n_peer} frames received, {pairer.n_pairs} paired, unpaired own "
+              f"{pairer.own_dropped}, unpaired peer {pairer.peer_dropped}"
+              + (f", 3B lag median {lags[len(lags) // 2] / 1000:.1f} ms, 95% {lags[95 * len(lags) // 100] / 1000:.1f} ms"
+                 if lags else "") + f"; pairs {a.pairs}", file=sys.stderr)
 
 
 if __name__ == "__main__":

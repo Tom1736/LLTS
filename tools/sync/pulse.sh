@@ -1,5 +1,7 @@
 #!/bin/sh
-# Reference pulse for camsync, Pi 3 only: hardware PWM0 on GPIO18 (header pin 12).
+# Reference pulse for camsync: hardware PWM0 on GPIO18 (header pin 12). Runs on the Pi that
+# is the clock source: the Pi 4B since 2026-12 (its GPIO18 is bridged to its GPIO17 and wired to
+# the Pi 3B's GPIO17); the Pi 3 before. Same overlay on both (BCM2837 and BCM2711).
 # The PWM runs from the Pi's crystal and needs no CPU, so the edges have no software jitter.
 # usage: sudo ./pulse.sh [hz] [high_us]   start (default 10 Hz, 1000 us high)
 #        sudo ./pulse.sh stop
