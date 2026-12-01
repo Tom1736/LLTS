@@ -80,18 +80,24 @@ Die libcamera-Angaben für R8 sind ca. 4 % zu hoch, siehe die Messungen in [test
 - Höhere Bildraten bekommt man per **Sensor-Crop (ROI)** über I2C, bis über 1000 fps (siehe [crop-evaluation.md](test-reports/crop-evaluation.md)).
 - Der Treiber streamt mit **Mirror und Flip** (Register 0x3820/0x3821). Bildkoordinaten (Ausgabe-Pixel) und Sensor-Array-Koordinaten sind also gespiegelt; `tools/crop/roi.py` rechnet das um.
 
-## Frame-Sync-Verkabelung
-Stand vor dem Pi 4B; wenn der Pi 4B den Takt übernimmt, gelten dieselben Pins am Pi 4B.
+## Verbindung Pi 3B ↔ Pi 4B (gemessen 2026-12-01)
+**Der Pi 4B gibt den Takt vor.** Er erzeugt auf GPIO18 einen 10-Hz-PWM-Takt, beide Pis lesen ihn auf GPIO17 ein und regeln ihre Kamera darauf (siehe [tools/sync/README.md](../tools/sync/README.md)). Gemessen mit einem Pull-up/Pull-down-Test (alle Pins bleiben Eingänge):
 
-Der Pi 3 gibt auf GPIO18 einen 10-Hz-PWM-Takt aus. Beide Pis lesen ihn auf GPIO17 ein und regeln ihre Kamera darauf (siehe [tools/sync/README.md](../tools/sync/README.md)).
-| Von | Nach |
-|---|---|
-| Pi 3 Pin 12 (GPIO18, PWM) | Pi 3 Pin 11 (GPIO17), Brücke |
-| Pi 3 Pin 12 (GPIO18) | Pi Zero Pin 11 (GPIO17), optional über 1 kΩ |
-| Pi 3 Pin 14 (GND) | Pi Zero Pin 14 (GND) |
+| Pi 3B | Pi 4B | Wozu |
+|---|---|---|
+| – | Pin 12 (GPIO18, PWM) ↔ Pin 11 (GPIO17), Brücke | Der 4B stempelt seinen eigenen Takt |
+| Pin 11 (GPIO17) | Pin 11/12 (GPIO17/18) | Takt zum 3B |
+| Pin 8 (GPIO14, TX) | Pin 10 (GPIO15, RX) | UART, gekreuzt (noch nicht aktiviert) |
+| Pin 10 (GPIO15, RX) | Pin 8 (GPIO14, TX) | UART, gekreuzt |
+| Pin 6 (GND) | GND | Gemeinsame Masse der beiden Pis |
 
-- Frei gehalten für später: GPIO14/15 (UART Zero → Pi 3) und GPIO7-11 (SPI0 für den DAC).
-- GPIO17 ist auf dem Zero auch SPI1 CE1. Wird SPI1 einmal gebraucht, den Eingang mit `camsync -l <pin>` verlegen.
+- Der GPIO18 des 3B ist nicht verdrahtet.
+- **Takt starten** (nach jedem Neustart, braucht `sudo`): `ssh -t pi4 "sudo ~/llts/tools/sync/pulse.sh"`. `camsync` läuft auf beiden Pis ohne `sudo` (Benutzer `tom` ist in der Gruppe `gpio`).
+- **Test 2026-12-01:** `camsync -t 12` gleichzeitig auf beiden Pis: beide LOCKED, 120 von 120 Flanken, Phasenfehler +3,6 ± 2,3 µs (3B) und +3,1 ± 2,8 µs (4B), max. 10,5 µs, 0 Drops.
+- **UART:** `enable_uart=1` steht noch auf keinem der beiden Pis in `config.txt`, GPIO14/15 sind Eingänge.
+- Frei gehalten: GPIO7-11 (SPI0, für einen späteren SPI-DAC).
+
+Vorher (mit dem Pi Zero) gab der Pi 3 den Takt vor: Pi 3 Pin 12 → Pi 3 Pin 11 (Brücke) und → Zero Pin 11, GND Pin 14 ↔ Pin 14.
 
 ## Galvo-Spiegel
 - **Bestellt:** ZJ15K Galvo-Scanner, [AliExpress 1005010190669822](https://de.aliexpress.com/item/1005010190669822.html)

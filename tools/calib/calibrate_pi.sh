@@ -22,7 +22,7 @@ export PYTHONIOENCODING=utf-8
 echo "== 1/4 live.py auf $PI_USER@$IP starten"
 ssh "$PI_USER@$IP" 'mkdir -p ~/t'
 scp -q "$HERE/live.py" "$PI_USER@$IP:t/live.py"
-ssh "$PI_USER@$IP" 'cd ~/t; pkill -f live.py; pkill rpicam-vid; sleep 1
+ssh "$PI_USER@$IP" 'cd ~/t; pkill -f "[l]ive.py"; pkill rpicam-vid; sleep 1
   setsid nohup timeout 10800 python3 live.py 1280 800 10 > live.log 2>&1 < /dev/null &
   exit 0'
 for _ in $(seq 30); do
@@ -47,4 +47,4 @@ echo "== 4/4 Stabilität"
 
 echo
 echo "Livebild läuft weiter (stoppt nach 3 h). Sofort beenden:"
-echo "  ssh $PI_USER@$IP 'pkill -f live.py; pkill rpicam-vid'"
+echo "  ssh $PI_USER@$IP 'pkill -f \"[l]ive.py\"; pkill rpicam-vid'"
