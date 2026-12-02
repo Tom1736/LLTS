@@ -39,6 +39,8 @@
 // -L: test mode, the target is the laser spot instead of a dark blob (move it with the galvo).
 // -s path: after each background learn, write the background (path) and the threshold map
 //   (path.thr.pgm) as 640x400 PGM.
+// -R dir [-N n]: record raw bands to dir/bands.bin (format and rule: see rec_push below), every n-th
+//   frame while following (default 3). For the detector's development data (docs/detection-plan.md).
 // -w dir: diagnosis: save the band of frames where the camera follows a target that the predicted
 //   band holds but no blob was found (coasting), as dir/<seq>_y<y0>.pgm (the band's rows only,
 //   after the flicker scaling, so they compare with the background), at most one per 40 ms and 400
@@ -55,7 +57,7 @@
 //                    [-h search_h (160)] [-p margin_px (10)] [-q jerk_psd px^2/s^5 (1e9)] [-x lost_ms (25)]
 //                    [-r percent] [-m min_px] [-b black] [-d dark_max] [-c spot_contrast] [-n frames]
 //                    [-l gpio_line] [-S] [-u host:port] [-t tty] [-B baud] [-O sync_offset_us] [-k K]
-//                    [-C port] [-v] [-L] [-s bg.pgm] [-w dir]
+//                    [-C port] [-v] [-L] [-s bg.pgm] [-w dir] [-R dir] [-N n]
 // build: gcc -O3 -Wall -pthread -o aimcam_crop aimcam_crop.c -lm
 #define _GNU_SOURCE
 #include <errno.h>
@@ -81,6 +83,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
@@ -562,15 +565,76 @@ static double seg_dist(double u, double v, double u1, double v1, double u2, doub
     return hypot(u - u1 - t * du, v - v1 - t * dv);
 }
 
+// ---------------------------------------------------------------- -R: band recorder
+// dir/bands.bin: one record per recorded frame, a 24-byte header (uint32 magic "BAND", uint32 seq,
+// int64 ts_us, uint16 y0, uint16 h, uint32 flags; little endian) and the band's h x 640 raw pixels
+// (before the flicker scaling). flags: 1 learning, 2 following a target, 4 hint active, 8 band fixed.
+// Recorded: every learning frame, every -N th frame while following (or hinted, or fixed), every
+// 5 x N th while searching. N not a multiple of 4, so the frames cycle through the flicker phases.
+// The frame loop copies into a RAM ring, a thread writes it to the file; a frame that doesn't fit
+// in the ring is dropped (counted in the 2 s line).
+typedef struct { uint32_t magic, seq; int64_t ts; uint16_t y0, h; uint32_t flags; } rec_hdr_t;
+#define REC_MAGIC 0x444e4142u
+#define REC_RING (128u << 20)
+static uint8_t *rring;
+static uint64_t rhead, rtail;                     // bytes put in / written out, ever
+static pthread_mutex_t rmu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t rcv = PTHREAD_COND_INITIALIZER;
+static int rec_fd = -1, rec_stop;
+static uint32_t rec_n, rec_drop;
+static void ring_put(uint64_t at, const void *src, size_t n) {
+    size_t o = at % REC_RING, a = n < REC_RING - o ? n : REC_RING - o;
+    memcpy(rring + o, src, a);
+    if (n > a) memcpy(rring, (const uint8_t *)src + a, n - a);
+}
+static void rec_push(uint32_t seq, int64_t ts, int y0, int h, uint32_t flags, const uint8_t *rows) {
+    rec_hdr_t hd = {REC_MAGIC, seq, ts, (uint16_t)y0, (uint16_t)h, flags};
+    size_t need = sizeof hd + (size_t)h * W;
+    pthread_mutex_lock(&rmu);
+    uint64_t head = rhead, used = rhead - rtail;
+    pthread_mutex_unlock(&rmu);
+    if (used + need > REC_RING) { rec_drop++; return; }
+    ring_put(head, &hd, sizeof hd);               // only this thread moves rhead; the writer stays behind it
+    ring_put(head + sizeof hd, rows, (size_t)h * W);
+    pthread_mutex_lock(&rmu);
+    rhead = head + need;
+    pthread_cond_signal(&rcv);
+    pthread_mutex_unlock(&rmu);
+    rec_n++;
+}
+static void *rec_writer(void *arg) {
+    (void)arg;
+    for (;;) {
+        pthread_mutex_lock(&rmu);
+        while (rhead == rtail && !rec_stop) pthread_cond_wait(&rcv, &rmu);
+        uint64_t head = rhead, tail = rtail;
+        int last = rec_stop;
+        pthread_mutex_unlock(&rmu);
+        while (tail < head) {
+            size_t o = tail % REC_RING, n = head - tail;
+            if (n > REC_RING - o) n = REC_RING - o;
+            if (n > (4u << 20)) n = 4u << 20;
+            ssize_t w = write(rec_fd, rring + o, n);
+            if (w <= 0) { perror("band recorder"); w = (ssize_t)n; }   // keep the ring moving
+            tail += (uint64_t)w;
+            pthread_mutex_lock(&rmu);
+            rtail = tail;
+            pthread_mutex_unlock(&rmu);
+        }
+        if (last) break;
+    }
+    return NULL;
+}
+
 // ---------------------------------------------------------------- main
 int main(int argc, char **argv) {
     double fps = 400, sync_off_us = 0, margin = 10, lost_ms = 25;
     int expo = 125, gain = 154, ratio = 50, minc = 40, nmax = 0, o, hmin = 48, hmax = -1, hsearch = 160;
-    const char *peer = NULL, *tty = NULL, *save_bg = NULL, *wdir = NULL;
-    int nsaved = 0;
+    const char *peer = NULL, *tty = NULL, *save_bg = NULL, *wdir = NULL, *rdir = NULL;
+    int nsaved = 0, rec_every = 3;
     double t_saved = 0;
     int baud = 3000000, gline = 17, use_sync = 1, ctrl_port = 0;
-    while ((o = getopt(argc, argv, "f:e:g:r:m:b:d:c:n:l:Su:t:B:O:k:C:vy:Y:h:p:q:x:Ls:w:")) != -1) switch (o) {
+    while ((o = getopt(argc, argv, "f:e:g:r:m:b:d:c:n:l:Su:t:B:O:k:C:vy:Y:h:p:q:x:Ls:w:R:N:")) != -1) switch (o) {
         case 'f': fps = atof(optarg); break;
         case 'e': expo = atoi(optarg); break;
         case 'g': gain = atoi(optarg); break;
@@ -594,6 +658,8 @@ int main(int argc, char **argv) {
         case 'h': hsearch = atoi(optarg); break;
         case 's': save_bg = optarg; break;
         case 'w': wdir = optarg; break;
+        case 'R': rdir = optarg; break;
+        case 'N': rec_every = atoi(optarg); break;
         case 'p': margin = atof(optarg); break;
         case 'q': kf_q = atof(optarg); break;
         case 'x': lost_ms = atof(optarg); break;
@@ -617,6 +683,10 @@ int main(int argc, char **argv) {
     int ov = 48, npos = hsearch >= H ? 1 : (H - ov + (hsearch - ov) - 1) / (hsearch - ov);
     if (npos < 2 && hsearch < H) npos = 2;
     int nph = fabs(fps / 100 - lround(fps / 100)) < 1e-6 && lround(fps / 100) <= MAXPH ? (int)lround(fps / 100) : 1;
+    if (rec_every < 1 || (nph > 1 && rec_every % nph == 0)) {
+        fprintf(stderr, "-N %d: must be >= 1 and not a multiple of %d (the flicker cycle)\n", rec_every, nph);
+        return 1;
+    }
 
     fsync_t fsy = {0};
     int gfd = -1;
@@ -691,6 +761,7 @@ int main(int argc, char **argv) {
     signal(SIGINT, on_sig);
     signal(SIGTERM, on_sig);
     signal(SIGHUP, on_sig);
+    signal(SIGPIPE, SIG_IGN);           // follow3d_crop may close our stdout first: still drain the recorder
     int type = rb.type;
     if (ioctl(fd, VIDIOC_STREAMON, &type) < 0) die("streamon");
     int xe = reg_rd16(0x3804), hh = reg_rd16(0x380c);
@@ -726,8 +797,19 @@ int main(int argc, char **argv) {
     int have_prev = 0;
     int st_frames = 0, st_trk = 0, st_gap = 0;   // stats since the last report (writes: band_writer)
     double st_proc = 0, st_h = 0;
-    pthread_t wth;
+    pthread_t wth, rth;
     if (pthread_create(&wth, NULL, band_writer, NULL) != 0) die("band writer thread");
+    if (rdir) {
+        char rp[512];
+        if (mkdir(rdir, 0755) < 0 && errno != EEXIST) die(rdir);
+        snprintf(rp, sizeof rp, "%s/bands.bin", rdir);
+        if ((rec_fd = open(rp, O_WRONLY | O_CREAT | O_TRUNC, 0644)) < 0) die(rp);
+        if (!(rring = malloc(REC_RING))) die("record ring");
+        if (pthread_create(&rth, NULL, rec_writer, NULL) != 0) die("record thread");
+        printf("# recording raw bands to %s: learning frames, every %d th following, every %d th searching\n", rp,
+               rec_every, 5 * rec_every);
+        fflush(stdout);
+    }
     char cmdbuf[256];
     int cmdlen = 0;
     double t_last_frame = now_us();
@@ -923,6 +1005,11 @@ int main(int argc, char **argv) {
         }
         if (!unc) for (int y = 0; y < cs.h; y++) memcpy(img + (cs.y0 + y) * W, map[b.index] + y * bpl, W);
         if (ioctl(fd, VIDIOC_QBUF, &b) < 0) die("qbuf");
+        if (rring && !unc && cs.h < H) {         // -R: raw band, before the flicker scaling
+            uint32_t fl = (learning ? 1 : 0) | (tg.state ? 2 : 0) | (t0 - hint_t < 100e3 ? 4 : 0) | (fixed ? 8 : 0);
+            if (learning || seq % (uint32_t)(fl ? rec_every : 5 * rec_every) == 0)
+                rec_push(seq, ts, cs.y0, cs.h, fl, img + cs.y0 * W);
+        }
 
         // ---- background learning
         if (learning) {
@@ -1102,13 +1189,20 @@ int main(int argc, char **argv) {
         if (++n % (int)(2 * fps) == 0) {
             pthread_mutex_lock(&smu);
             printf("# 2 s: %d frames (%d lost), band %.0f rows avg, proc %.0f us avg, target in %.0f%%; %d band writes "
-                   "(%.0f us avg, k+1 %d, k+2 %d, k+3 %d, later %d, waited %d, dropped %d, unknown band %d); flicker gain now %.3f\n",
+                   "(%.0f us avg, k+1 %d, k+2 %d, k+3 %d, later %d, waited %d, dropped %d, unknown band %d); flicker gain now %.3f",
                    st_frames, st_gap, st_h / st_frames, st_proc / st_frames, 100.0 * st_trk / st_frames, st_writes,
                    st_writes ? st_wsum / st_writes : 0.0, st_k[1], st_k[2], st_k[3], st_k[4] + st_k[5], st_wait, st_drop, st_unc, g);
             st_writes = st_unc = st_wait = st_drop = 0;
             memset(st_k, 0, sizeof st_k);
             st_wsum = 0;
             pthread_mutex_unlock(&smu);
+            if (rring) {
+                pthread_mutex_lock(&rmu);
+                double ring = 100.0 * (rhead - rtail) / REC_RING, mb = rtail / 1048576.0;
+                pthread_mutex_unlock(&rmu);
+                printf("; recorded %u frames (%u dropped), %.0f MB written, ring %.0f%% full", rec_n, rec_drop, mb, ring);
+            }
+            printf("\n");
             fflush(stdout);
             st_frames = st_trk = st_gap = 0;
             st_proc = st_h = 0;
@@ -1119,6 +1213,15 @@ int main(int argc, char **argv) {
     pthread_cond_signal(&scv);
     pthread_mutex_unlock(&smu);
     pthread_join(wth, NULL);
+    if (rring) {
+        pthread_mutex_lock(&rmu);
+        rec_stop = 1;
+        pthread_cond_signal(&rcv);
+        pthread_mutex_unlock(&rmu);
+        pthread_join(rth, NULL);
+        close(rec_fd);
+        printf("# recorder: %u frames, %u dropped, %.0f MB\n", rec_n, rec_drop, rtail / 1048576.0);
+    }
     ioctl(fd, VIDIOC_STREAMOFF, &type);
     return 0;
 }

@@ -25,7 +25,8 @@ Delay test (at start, after the zero): camera B's band is fixed on the laser spo
   D0, rise tau) is fitted to the spot's position in the frames around the steps: D = D0 + tau / 2.
   Repeated with --delay-only to check it.
 Zero: both cameras sweep (no target) while the laser spots are measured.
-No frame recording (aimcam_crop doesn't record).
+Frame recording: aimcam_crop -R dir (raw bands, every -N th frame), e.g. here
+  follow3d_crop.py -- -R ~/runs/bands_B and on the Pi 3B aimcam3d_crop.sh 0 -R ~/runs/bands_A.
 
 Laser safety: the beam scans the zero grid and the delay steps at start and then follows the object,
 so keep faces out of the area the galvo can reach.

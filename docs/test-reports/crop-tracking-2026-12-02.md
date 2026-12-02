@@ -41,6 +41,7 @@ The 2026-11-02 crop evaluation used 1280x800. Measured again in the 640x400 skip
   - `-L`: the laser spot is the target (for tests with `galvo_path.py`)
   - `-s path`: save the background and thresholds
   - `-w dir`: save the band of frames where the target was in the band but not found
+  - `-R dir [-N n]` (added in the evening): record raw bands to `dir/bands.bin` (every learning frame, every n-th frame while following, default 3, every 5n-th while searching); reader `tools/detect/bands.py`. First use: [detection-data-2026-12-02.md](detection-data-2026-12-02.md)
 
 `follow3d_crop.py` (Pi 4B):
 - **Pairing and matching:** frames are paired as before, at 400 fps, over the UART. Blobs are matched in plain floats (55 µs instead of 570 µs for numpy). Python needs 0.45 ms per pair without aiming, 1.2 ms with it.
@@ -83,6 +84,14 @@ The 2026-11-02 crop evaluation used 1280x800. Measured again in the 640x400 skip
 4. **Untested on the Pis** (they were off): the last changes (`-s`, `-w`, `--lines`, the `/tmp` log). Rebuild `aimcam_crop` on both Pis first.
 
 ## How to run
+From the Mac, all in one (stops a tracker still running, starts the sync pulse, camera A, then the tracker; Ctrl-C stops it):
+```
+./tools/track/start_tracking.sh
+```
+By hand, after a reboot of the Pi 4B first the sync pulse (without it there are no pairs):
+```
+ssh -o HostName=192.168.1.88 pi4 'sudo ~/llts/tools/sync/pulse.sh'
+```
 Pi 3B:
 ```
 ~/llts/tools/track/aimcam3d_crop.sh 0 &
