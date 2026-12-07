@@ -39,7 +39,7 @@ Unterbrochen? Einfach denselben Befehl noch einmal starten. Die vorhandenen Bild
   - Die **äußeren Felder** zählen nur, wenn das Brett **wirklich bis an den Bildrand** reicht. **Ecken sind am wichtigsten**, vor allem die unteren. Beim Zero fehlten genau die.
   - **Mitte = „nah":** Das Brett ist groß im Bild, aber noch scharf.
 - Dabei **kippen** (20–40° in alle Richtungen) und ab und zu **drehen**. Es darf auch die Kamera bewegt werden statt des Tablets, nur nicht während einer Aufnahme.
-- Richtungen gelten **wie auf der Webseite**. Ist die Kamera auf dem Kopf montiert, ist links und rechts bzw. oben und unten vertauscht.
+- Richtungen gelten **wie auf der Webseite**. Die Seite dreht das Bild um 180°, weil die Kameras auf dem Kopf montiert sind (Knopf **Bild drehen** schaltet um, der Browser merkt sich die Wahl). Das 3×3-Raster dreht sich mit. Die gespeicherten Bilder bleiben in Sensor-Ausrichtung.
 
 ## Typische Probleme
 | Meldung / Symptom | Ursache | Lösung |

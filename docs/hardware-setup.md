@@ -1,14 +1,14 @@
-# Hardware und Zugang (Stand 2026-11-30)
+# Hardware und Zugang (Stand 2026-12-07)
 
 ## Geräte im WLAN (192.168.1.0/24)
 | | Pi Zero W | Pi 3B | Pi 4B |
 |---|---|---|---|
 | IP | **192.168.1.48** | **192.168.1.94** | **192.168.1.88** (WLAN), 192.168.1.87 (LAN) |
-| Hostname | `pizero` | – | `raspberry` |
+| Hostname | `pizero` | `raspberry3b` | `raspberry4b` |
 | MAC | b8:27:eb:43:13:ce | b8:27:eb:7a:1b:5e | WLAN 98:fe:54:22:6e:2a, LAN 98:fe:54:22:6e:29 |
 | Modell | Raspberry Pi Zero W Rev 1.1: ARMv6, **1 Kern**, 426 MB RAM | Raspberry Pi 3 Model B Rev 1.2, 64-bit | Raspberry Pi 4 Model B Rev 1.5, 4 Kerne, 2 GB RAM |
-| OS | Raspbian 13, Kernel 6.18.50+rpt-rpi-v6 | Debian 13, Kernel 6.18.50 | Debian 13, Kernel 6.18.34+rpt-rpi-v8 |
-| libcamera / rpicam-apps | 0.7.2 / 1.13.0 | 0.7.2 / 1.14.0 | 0.7.1 / – |
+| OS | Raspbian 13, Kernel 6.18.50+rpt-rpi-v6 | Debian 13, Kernel 6.18.50 | Debian 13, Kernel 6.18.65+rpt-rpi-v8 (neu installiert 2026-12-05) |
+| libcamera / rpicam-apps | 0.7.2 / 1.13.0 | 0.7.2 / 1.14.0 | 0.8.0 / 1.15.0 |
 | Benutzer | `tom` | `tom` | `tom` |
 | Kamera | OV9281, Bild steht auf dem Kopf (Kamera um 180° gedreht montiert) | OV9281 | OV9281 (in `config.txt` eingetragen) |
 | Rolle | Kamera-Knoten B | Kamera-Knoten A, bisher Hauptschleife | **Neuer Hauptknoten**, steuert seit 2026-11-30 den Galvo-DAC |
@@ -16,7 +16,7 @@
 
 - **Die IPs kommen per DHCP und können sich ändern.** Am besten im Router fest reservieren.
 - **Pi finden:** In der Geräteliste des Routers oder mit `arp -a` am PC. Pi Zero W und Pi 3B haben MAC-Adressen, die mit `b8-27-eb` beginnen, der Pi 4B mit `98-fe-54`.
-- **Passwort:** nicht im Repo, im Team nachfragen. `sudo` verlangt ebenfalls das Passwort (auch auf dem Pi 4B).
+- **Passwort:** nicht im Repo, im Team nachfragen. `sudo` geht auf dem Pi 3B und dem Pi 4B ohne Passwort (`/etc/sudoers.d/010-tom-nopasswd`), auf dem Zero verlangt es das Passwort.
 - **Pi 4B im WLAN:** seit 2026-11-30 im Router-WLAN (5 GHz, Kanal 52), eingerichtet mit NetworkManager (`nmcli`), verbindet sich nach einem Neustart selbst. Das LAN-Kabel ist nicht mehr nötig; ohne Kabel ist der Pi nur unter .88 erreichbar.
 
 ## Verbinden
@@ -29,7 +29,7 @@ ssh tom@192.168.1.88        # 4B (WLAN)
 ```
 type %USERPROFILE%\.ssh\id_ed25519.pub | ssh tom@<ip> "mkdir -p ~/.ssh && chmod 700 ~/.ssh && cat >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys"
 ```
-Stand 2026-11-03 ist auf beiden Pis ein Schlüssel vom Mac hinterlegt (SSH-Aliase `pi3` und `pizero`). Seit 2026-11-30 auch auf dem Pi 4B (Schlüssel `~/.ssh/pi4`, Alias `pi4`; der Alias zeigt noch auf die LAN-Adresse .87, über WLAN `ssh -o HostName=192.168.1.88 pi4`).
+Stand 2026-11-03 ist auf beiden Pis ein Schlüssel vom Mac hinterlegt (SSH-Aliase `pi3` und `pizero`). Seit 2026-11-30 auch auf dem Pi 4B (Schlüssel `~/.ssh/pi4`, Alias `pi4`, zeigt seit 2026-12-07 auf die WLAN-Adresse .88).
 
 ## Kamera-Konfiguration
 
@@ -87,17 +87,44 @@ Die libcamera-Angaben für R8 sind ca. 4 % zu hoch, siehe die Messungen in [test
 |---|---|---|
 | – | Pin 12 (GPIO18, PWM) ↔ Pin 11 (GPIO17), Brücke | Der 4B stempelt seinen eigenen Takt |
 | Pin 11 (GPIO17) | Pin 11/12 (GPIO17/18) | Takt zum 3B |
-| Pin 8 (GPIO14, TX) | Pin 10 (GPIO15, RX) | UART, gekreuzt (noch nicht aktiviert) |
+| Pin 8 (GPIO14, TX) | Pin 10 (GPIO15, RX) | UART, gekreuzt |
 | Pin 10 (GPIO15, RX) | Pin 8 (GPIO14, TX) | UART, gekreuzt |
 | Pin 6 (GND) | GND | Gemeinsame Masse der beiden Pis |
 
 - Der GPIO18 des 3B ist nicht verdrahtet.
 - **Takt starten** (nach jedem Neustart, braucht `sudo`): `ssh -t pi4 "sudo ~/llts/tools/sync/pulse.sh"`. `camsync` läuft auf beiden Pis ohne `sudo` (Benutzer `tom` ist in der Gruppe `gpio`).
 - **Test 2026-12-01:** `camsync -t 12` gleichzeitig auf beiden Pis: beide LOCKED, 120 von 120 Flanken, Phasenfehler +3,6 ± 2,3 µs (3B) und +3,1 ± 2,8 µs (4B), max. 10,5 µs, 0 Drops.
-- **UART:** `enable_uart=1` steht noch auf keinem der beiden Pis in `config.txt`, GPIO14/15 sind Eingänge.
+- **UART:** seit 2026-12-07 auf beiden Pis aktiv (`enable_uart=1`, `dtoverlay=disable-bt`, keine Konsole auf `serial0`): `/dev/serial0` → `ttyAMA0` (PL011). Getestet mit 115200 Baud in beide Richtungen (siehe unten).
 - Frei gehalten: GPIO7-11 (SPI0, für einen späteren SPI-DAC).
 
 Vorher (mit dem Pi Zero) gab der Pi 3 den Takt vor: Pi 3 Pin 12 → Pi 3 Pin 11 (Brücke) und → Zero Pin 11, GND Pin 14 ↔ Pin 14.
+
+## Pi 4B neu installiert (2026-12-05) und neu eingerichtet (2026-12-07)
+Die SD-Karte des Pi 4B wurde am 2026-12-05 neu bespielt (Debian 13 trixie, gleiche Hardware, gleiche MAC). Am 2026-12-07 gefunden:
+- `config.txt` im Auslieferungszustand: `#dtparam=i2c_arm=on` auskommentiert (kein `/dev/i2c-1`, DAC nicht erreichbar), `camera_auto_detect=1` ohne `dtoverlay=ov9281` (`rpicam-hello`: „No cameras available!“), kein UART.
+- `cmdline.txt` enthielt `console=serial0,115200`: Eine Login-Konsole hätte auf dem UART gelegen.
+- `sudo` verlangte ein Passwort, `~/llts` (Skripte, `camsync`, `aimcam`) fehlte.
+- Der SSH-Schlüssel vom Mac war noch hinterlegt (vom Imager), der Alias `pi4` zeigte auf die alte LAN-Adresse .87.
+
+**Neu einrichten** mit [tools/setup/pi_setup.sh](../tools/setup/pi_setup.sh). Das Skript übernimmt den Stand des Pi 3B: sudo ohne Passwort, Header-I2C und Kamera-I2C mit 400 kHz, `camera_auto_detect=0` und `dtoverlay=ov9281`, `enable_uart=1` und `dtoverlay=disable-bt`, keine Konsole auf `serial0`, `i2c-dev` beim Start, `i2c-tools`. Es sichert `config.txt` und `cmdline.txt` als `*.bak-<Datum>` und kann mehrfach laufen. Braucht einmal das Passwort:
+```
+scp tools/setup/pi_setup.sh pi4:/tmp/ && ssh -t pi4 sudo sh /tmp/pi_setup.sh
+ssh pi4 sudo reboot
+```
+Noch offen: `~/llts/tools` wieder auf den Pi 4B kopieren und `camsync`/`aimcam` dort bauen.
+
+**Tests 2026-12-07** (alle bestanden):
+| Was | Wie | Ergebnis |
+|---|---|---|
+| Takt-Leitung | 4B GPIO18 per libgpiod auf 1/0 gesetzt, GPIO17 auf beiden Pis mit Gegen-Pull gelesen (vor dem Setup, ohne `sudo`) | 4B und 3B folgen beide |
+| DAC-Leitungen | I2C per Software auf GPIO2/3 (nur Adressbyte, Galvo bewegt sich nicht), vor dem Setup | Nur 0x5F antwortet |
+| UART 3B TX → 4B RX, Ruhepegel | 4B GPIO15 mit Pull-down gelesen | 1 (TX des 3B liegt an) |
+| sudo | `sudo -n true` | ohne Passwort |
+| I2C | `sudo i2cdetect -y 1` | 0x5F |
+| Kamera | `rpicam-hello --list-cameras` | `ov9281 [1280x800 10-bit MONO]` |
+| UART | `stty -F /dev/serial0 115200 raw -echo`, eine Zeile senden, auf der Gegenseite `cat` | 4B → 3B und 3B → 4B kommen an |
+
+Nicht getestet: der Scope-Marker auf GPIO27 (braucht das Oszilloskop), Galvo-Bewegung, `camsync` mit dem echten Takt.
 
 ## Galvo-Spiegel
 - **Bestellt:** ZJ15K Galvo-Scanner, [AliExpress 1005010190669822](https://de.aliexpress.com/item/1005010190669822.html)

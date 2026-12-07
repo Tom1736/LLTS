@@ -73,7 +73,7 @@ Free-running, the two cameras were half a millisecond apart. Locked, they sit wi
 
 Automatic capture from a tablet checkerboard, 60 views, 0.148 px reprojection error. Measured field of view 66.7° × 44.8°. [Report](docs/test-reports/test-results-2026-11-02.md)
 
-The full plan for stereo, galvo and real-time calibration: [calibration](docs/calibration.md).
+The full plan for stereo, galvo and real-time calibration: [calibration](docs/calibration.md). **Which calibration is in use, how to load it and how to redo it: [calib/README.md](calib/README.md).**
 
 ### Beam and mount
 
@@ -129,7 +129,7 @@ flowchart LR
 
 ### Running it
 
-Calibration: `calib/galvo-2026-11-30-fast` (stereo + galvo). Laser safety: the beam scans the zero grid at start and then follows the object, so keep faces out of the galvo's range.
+Calibration: `calib/galvo-2026-11-30-fast` (stereo + galvo); see [calib/README.md](calib/README.md) for its status and how to make a new one. Laser safety: the beam scans the zero grid at start and then follows the object, so keep faces out of the galvo's range.
 
 1. After a reboot only: start the sync pulse on the Pi 4B.
    ```
@@ -191,7 +191,7 @@ tools/crop     sensor window over I2C        tools/sync    camera frame sync, fl
 tools/calib    live view and calibration     tools/track   stereo tracker (aimcam, follow3d), checks
 tools/dac      DAC driver, galvo patterns    tools/stereo  stereo and galvo models, calibration fits
 cad/           head mount (OpenSCAD, STL, 3MF)
-calib/         calibration data per camera and rig
+calib/         calibration data per camera and rig, guide in calib/README.md
 ```
 
 Some setup notes are in German; the reports are in English.

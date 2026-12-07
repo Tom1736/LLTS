@@ -59,6 +59,7 @@ button{font:inherit}
  <span>Helligkeit: <b id="br">-</b></span>
  <span>Überbelichtet: <b id="cl">-</b></span>
  <span><b id="fps">-</b> fps</span>
+ <span><button id="rot">Bild drehen</button> <span id="rotl"></span></span>
 </div>
 <div id="cal" style="display:none;padding:6px 12px;background:#222;align-items:center;gap:18px">
  <span>Kalibrierbilder: <b id="cn" style="font-size:26px">0</b></span>
@@ -71,6 +72,13 @@ const c=document.getElementById('c'),x=c.getContext('2d',{willReadFrequently:tru
 let peak=0,frames=0,t0=performance.now();
 document.getElementById('rs').onclick=()=>{peak=0};
 const $=id=>document.getElementById(id);
+// display only: the camera is mounted upside down, so the page turns the picture by 180 deg
+// (default on, remembered in the browser). /frame.jpg stays in sensor orientation, as the
+// calibration capture and the tracker use it.
+let rot=localStorage.getItem('rot180')!=='0';
+function showRot(){$('rotl').textContent=rot?'(um 180° gedreht)':'(Sensor-Ausrichtung)';}
+$('rot').onclick=()=>{rot=!rot;localStorage.setItem('rot180',rot?'1':'0');showRot();};
+showRot();
 function analyse(w,h){
   // centre ROI: middle half in each direction
   const rx=w>>2,ry=h>>2,rw=w>>1,rh=h>>1;
@@ -96,7 +104,8 @@ async function loop(){
     const r=await fetch('/frame.jpg?'+Date.now(),{cache:'no-store'});
     const b=await createImageBitmap(await r.blob());
     if(c.width!==b.width){c.width=b.width;c.height=b.height;}
-    x.drawImage(b,0,0);
+    if(rot){x.save();x.translate(b.width,b.height);x.rotate(Math.PI);x.drawImage(b,0,0);x.restore();}
+    else x.drawImage(b,0,0);
     const [s,br,cl]=analyse(b.width,b.height);
     overlay(b.width,b.height);
     peak=Math.max(peak,s);
@@ -116,8 +125,9 @@ async function cal(){
     if(s.n!==undefined){
       $('cal').style.display='flex';$('cn').textContent=s.n;$('cm').textContent=s.msg||'';
       $('cm').style.color=s.color||'#eee';
-      // grid is in image coordinates, the same orientation the page shows
-      $('grid').innerHTML=s.grid.map(r=>'<tr>'+r.map(v=>
+      // grid is in sensor image coordinates: turn it with the picture
+      const gr=rot?s.grid.slice().reverse().map(r=>r.slice().reverse()):s.grid;
+      $('grid').innerHTML=gr.map(r=>'<tr>'+r.map(v=>
         `<td style="width:34px;height:22px;border:1px solid #555;text-align:center;background:${v>=3?'#2a6':v>0?'#a82':'#822'}">${v}</td>`).join('')+'</tr>').join('');
       if(lastN>=0&&s.n>lastN){c.style.outline='8px solid #2f6';setTimeout(()=>c.style.outline='',400);}
       lastN=s.n;
@@ -157,6 +167,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "image/jpeg")
             self.send_header("Cache-Control", "no-store")
+            self.send_header("Access-Control-Allow-Origin", "*")   # dual.html reads both Pis' frames
             self.send_header("Content-Length", str(len(jpg)))
             self.end_headers()
             self.wfile.write(jpg)

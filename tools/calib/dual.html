@@ -1,0 +1,166 @@
+<!DOCTYPE html>
+<html lang="de"><head><meta charset="utf-8"><title>Kamera A und B</title>
+<!--
+Both camera streams at once, to compare them. Open this file in a browser on a computer in the
+same network. Each Pi must run the live view:  ssh <pi> 'cd ~/llts/tools/calib && python3 live.py'
+(it serves /frame.jpg on port 8000 with Access-Control-Allow-Origin, so this page can read the pixels).
+Modes: side by side with a horizontal guide line, overlay (A red, B cyan), blink (A/B alternating).
+The 180° turn is display only, as in live.py.
+-->
+<style>
+body{margin:0;background:#111;color:#eee;font:14px system-ui,sans-serif}
+#bar{padding:8px 12px;display:flex;gap:18px;flex-wrap:wrap;align-items:center;background:#1b1b1b}
+#bar input[type=text]{width:120px;background:#222;color:#eee;border:1px solid #444;padding:2px 4px;font:inherit}
+button{font:inherit}
+button.on{background:#2a6;color:#fff}
+#stats{padding:4px 12px;display:flex;gap:28px;flex-wrap:wrap}
+#stats b{font-variant-numeric:tabular-nums}
+#view{display:flex;gap:6px;justify-content:center;padding:6px;position:relative}
+.cam{position:relative}
+.cam span{position:absolute;left:6px;top:4px;background:rgba(0,0,0,.6);padding:2px 6px;font-weight:600}
+canvas{display:block;max-width:calc(50vw - 12px);max-height:calc(100vh - 110px);cursor:crosshair}
+#view.one canvas{max-width:calc(100vw - 12px)}
+.err{color:#f66}
+</style></head><body>
+<div id="bar">
+ <label>A (Pi 3B, links) <input type="text" id="hA"></label>
+ <label>B (Pi 4B, rechts) <input type="text" id="hB"></label>
+ <span>Ansicht:
+  <button data-m="side">Nebeneinander</button>
+  <button data-m="over">Überlagert (A rot, B cyan)</button>
+  <button data-m="blink">Blinken</button></span>
+ <button id="rot">Bild drehen</button>
+ <button id="grid">Raster</button>
+ <button id="rs">Max zurücksetzen</button>
+</div>
+<div id="stats">
+ <span>A: Schärfe <b id="sA">-</b> (max <b id="mA">-</b>), Helligkeit <b id="bA">-</b>, <b id="fA">-</b> fps <span id="eA" class="err"></span></span>
+ <span>B: Schärfe <b id="sB">-</b> (max <b id="mB">-</b>), Helligkeit <b id="bB">-</b>, <b id="fB">-</b> fps <span id="eB" class="err"></span></span>
+ <span>B/A Schärfe: <b id="ratio">-</b></span>
+ <span id="yinfo"></span>
+</div>
+<div id="view">
+ <div class="cam" id="wA"><span>A</span><canvas id="cA"></canvas></div>
+ <div class="cam" id="wB"><span>B</span><canvas id="cB"></canvas></div>
+</div>
+<script>
+const $ = id => document.getElementById(id);
+// settings are remembered where the browser allows storage (some previews don't)
+const store = (k, d) => { try { return localStorage.getItem('dual_' + k) ?? d; } catch (e) { return d; } };
+const save = (k, v) => { try { localStorage.setItem('dual_' + k, v); } catch (e) {} };
+$('hA').value = store('hA', '192.168.1.94'); $('hB').value = store('hB', '192.168.1.88');
+$('hA').onchange = () => save('hA', $('hA').value.trim()); $('hB').onchange = () => save('hB', $('hB').value.trim());
+let mode = store('mode', 'side'), rot = store('rot', '1') === '1', grid = store('grid', '0') === '1';
+let guideY = null, blinkB = false;
+const img = {A: null, B: null}, peak = {A: 0, B: 0}, cnt = {A: 0, B: 0}, t0 = {A: performance.now(), B: performance.now()};
+const sharp = {A: 0, B: 0};
+const work = document.createElement('canvas'), wx = work.getContext('2d', {willReadFrequently: true});
+
+function setMode(m) {
+  mode = m; save('mode', m);
+  document.querySelectorAll('[data-m]').forEach(b => b.classList.toggle('on', b.dataset.m === m));
+  $('wB').style.display = m === 'side' ? '' : 'none';
+  $('view').classList.toggle('one', m !== 'side');
+  $('wA').querySelector('span').textContent = m === 'side' ? 'A' : m === 'over' ? 'A rot / B cyan' : 'A';
+}
+document.querySelectorAll('[data-m]').forEach(b => b.onclick = () => setMode(b.dataset.m));
+$('rot').onclick = () => { rot = !rot; save('rot', rot ? '1' : '0'); $('rot').classList.toggle('on', rot); };
+$('grid').onclick = () => { grid = !grid; save('grid', grid ? '1' : '0'); $('grid').classList.toggle('on', grid); };
+$('rs').onclick = () => { peak.A = peak.B = 0; };
+$('rot').classList.toggle('on', rot); $('grid').classList.toggle('on', grid);
+setMode(mode);
+setInterval(() => { blinkB = !blinkB; }, 600);
+
+// pixels of one frame, turned if wanted (grey values, Float32Array)
+function pixels(bm) {
+  work.width = bm.width; work.height = bm.height;
+  if (rot) { wx.save(); wx.translate(bm.width, bm.height); wx.rotate(Math.PI); wx.drawImage(bm, 0, 0); wx.restore(); }
+  else wx.drawImage(bm, 0, 0);
+  const d = wx.getImageData(0, 0, bm.width, bm.height).data, g = new Float32Array(bm.width * bm.height);
+  for (let i = 0; i < g.length; i++) g[i] = d[i * 4];
+  return {w: bm.width, h: bm.height, g};
+}
+// sharpness: mean squared Laplacian in the centre half, as in live.py
+function analyse(p) {
+  const {w, h, g} = p, x0 = w >> 2, y0 = h >> 2;
+  let s = 0, n = 0, sum = 0;
+  for (let y = y0 + 1; y < y0 + (h >> 1) - 1; y++) for (let x = x0 + 1; x < x0 + (w >> 1) - 1; x++) {
+    const i = y * w + x, l = 4 * g[i] - g[i - 1] - g[i + 1] - g[i - w] - g[i + w]; s += l * l; n++;
+  }
+  for (let i = 0; i < g.length; i += 7) sum += g[i];
+  return [s / n, sum / (g.length / 7)];
+}
+async function poll(c) {
+  for (;;) {
+    const host = $('h' + c).value.trim();
+    try {
+      const t = performance.now(), ac = new AbortController(), to = setTimeout(() => ac.abort(), 5000);
+      const r = await fetch(`http://${host}:8000/frame.jpg?${Date.now()}`, {cache: 'no-store', signal: ac.signal});
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      const blob = await r.blob(); clearTimeout(to);
+      // live.py waits up to 2 s for a new frame and then sends the old one: a slow answer means
+      // the camera stopped delivering (dmesg "stream on failed": reboot that Pi)
+      const stale = performance.now() - t > 1800;
+      const p = pixels(await createImageBitmap(blob));
+      const [s, br] = analyse(p);
+      img[c] = p; sharp[c] = s; peak[c] = Math.max(peak[c], s);
+      $('s' + c).textContent = s.toFixed(1); $('m' + c).textContent = peak[c].toFixed(1);
+      $('b' + c).textContent = br.toFixed(0);
+      $('e' + c).textContent = stale ? 'Bild steht: die Kamera liefert keine neuen Bilder (Pi neu starten)' : '';
+      cnt[c]++; const now = performance.now();
+      if (now - t0[c] > 1000) { $('f' + c).textContent = (cnt[c] * 1000 / (now - t0[c])).toFixed(1); cnt[c] = 0; t0[c] = now; }
+      if (sharp.A && sharp.B) $('ratio').textContent = (sharp.B / sharp.A).toFixed(2);
+    } catch (e) {
+      $('e' + c).textContent = `keine Bilder von ${host}:8000 (läuft live.py?)`;
+      await new Promise(r => setTimeout(r, 1000));
+    }
+  }
+}
+function put(canvas, p, fn) {
+  if (canvas.width !== p.w) { canvas.width = p.w; canvas.height = p.h; }
+  const ctx = canvas.getContext('2d'), out = ctx.createImageData(p.w, p.h), d = out.data;
+  fn(d); ctx.putImageData(out, 0, 0); return ctx;
+}
+function lines(ctx, w, h) {
+  if (grid) {
+    ctx.strokeStyle = 'rgba(255,255,255,.3)'; ctx.lineWidth = 1; ctx.beginPath();
+    for (let x = 0; x <= w; x += w / 8) { ctx.moveTo(x, 0); ctx.lineTo(x, h); }
+    for (let y = 0; y <= h; y += h / 8) { ctx.moveTo(0, y); ctx.lineTo(w, y); }
+    ctx.stroke();
+  }
+  if (guideY !== null) {
+    ctx.strokeStyle = 'rgba(255,220,0,.9)'; ctx.lineWidth = 1; ctx.beginPath();
+    ctx.moveTo(0, guideY + .5); ctx.lineTo(w, guideY + .5); ctx.stroke();
+  }
+}
+function draw() {
+  if (mode === 'side') {
+    for (const c of 'AB') if (img[c]) {
+      const p = img[c];
+      const ctx = put($('c' + c), p, d => { for (let i = 0; i < p.g.length; i++) { const v = p.g[i]; d[4*i] = d[4*i+1] = d[4*i+2] = v; d[4*i+3] = 255; } });
+      lines(ctx, p.w, p.h);
+    }
+  } else if (img.A && img.B && img.A.w === img.B.w) {
+    const a = img.A, b = img.B;
+    const ctx = put($('cA'), a, d => {
+      for (let i = 0; i < a.g.length; i++) {
+        if (mode === 'over') { d[4*i] = a.g[i]; d[4*i+1] = d[4*i+2] = b.g[i]; }
+        else { const v = (blinkB ? b : a).g[i]; d[4*i] = d[4*i+1] = d[4*i+2] = v; }
+        d[4*i+3] = 255;
+      }
+    });
+    if (mode === 'blink') $('wA').querySelector('span').textContent = blinkB ? 'B' : 'A';
+    lines(ctx, a.w, a.h);
+  }
+  requestAnimationFrame(draw);
+}
+for (const c of 'AB') {
+  const cv = $('c' + c);
+  cv.addEventListener('mousemove', e => {
+    const r = cv.getBoundingClientRect(); guideY = Math.round((e.clientY - r.top) * cv.height / r.height);
+    $('yinfo').textContent = `Linie bei Zeile ${guideY}`;
+  });
+  cv.addEventListener('mouseleave', () => { guideY = null; $('yinfo').textContent = ''; });
+}
+poll('A'); poll('B'); draw();
+</script></body></html>
