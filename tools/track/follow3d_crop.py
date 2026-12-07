@@ -36,6 +36,7 @@ usage: follow3d_crop.py [--fps 400] [--q MM2_S5] [--lead-ms D | --no-delay-test]
 """
 import argparse
 import datetime
+import glob
 import json
 import math
 import os
@@ -150,9 +151,23 @@ def undistort(pts, K, dist):
     return xs, ys
 
 
+def gap_scale(z):
+    """The rays' gap for a fixed error in px grows with depth: --max-gap holds up to 1 m, beyond
+    that it (and a gap's cost) is scaled by z / 1 m."""
+    return max(1.0, z / 1000.0)
+
+
+def meas_at(meas, z):
+    """Measurement variances X, Y, Z (mm^2) at depth z: --meas-mm holds up to 1 m; beyond, a fixed
+    error in px makes the lateral error grow with z and the depth error with z^2 (640x400 at 3 m:
+    ~30 mm depth noise)."""
+    k = max(1.0, z / 1000.0) ** 2
+    return [meas[0] * k, meas[1] * k, meas[2] * k * k]
+
+
 def match(S, ca, cb, zlo, zhi, max_gap, max_epi, last_P):
-    """Best A x B blob pair: rays that meet (epipolar error and gap), depth in range, near the
-    last position. Returns (P or None, gap, epi, (uA, vA, uB, vB), n_tried); P is None when no
+    """Best A x B blob pair: rays that meet (epipolar error and gap, see gap_scale), depth in range,
+    near the last position. Returns (P or None, gap, epi, (uA, vA, uB, vB), n_tried); P is None when no
     pair passes, the other values then describe the closest pair."""
     # Undistort every blob once (k per camera), then pair them up: the same maths as
     # Stereo.triangulate and Stereo.epipolar_px, which would undistort each of the k x k pairs
@@ -177,8 +192,9 @@ def match(S, ca, cb, zlo, zhi, max_gap, max_epi, last_P):
     p1, p2 = s[:, None] * dA, S.t + u[:, None] * dB
     P, gap = (p1 + p2) / 2, np.linalg.norm(p1 - p2, axis=-1)
     uA, vA, uB, vB = full(ca[ia, 0]), full(ca[ia, 1]), full(cb[ib, 0]), full(cb[ib, 1])
-    cost = gap + (NEAR_MM * np.linalg.norm(P - last_P, axis=1) if last_P is not None else 0)
-    bad = (np.abs(epi) > max_epi) | (gap > max_gap) | (P[:, 2] < zlo) | (P[:, 2] > zhi)
+    gs = np.maximum(1.0, P[:, 2] / 1000.0)                               # gap_scale
+    cost = gap / gs + (NEAR_MM * np.linalg.norm(P - last_P, axis=1) if last_P is not None else 0)
+    bad = (np.abs(epi) > max_epi) | (gap > max_gap * gs) | (P[:, 2] < zlo) | (P[:, 2] > zhi)
     i = int(np.argmin(np.where(bad, np.inf, cost)))
     ok = not bad[i]
     if not ok:
@@ -233,11 +249,11 @@ class FastStereo:
                 n += 1
                 P, gap, epi = self.tri(xa[i], ya[i], xb[j], yb[j])
                 uv = (2 * ca[i][0] + 0.5, 2 * ca[i][1] + 0.5, 2 * cb[j][0] + 0.5, 2 * cb[j][1] + 0.5)
-                if abs(epi) > max_epi or gap > max_gap or not zlo <= P[2] <= zhi:
+                if abs(epi) > max_epi or gap > max_gap * gap_scale(P[2]) or not zlo <= P[2] <= zhi:
                     if worst is None or abs(epi) < abs(worst[2]):
                         worst = (P, gap, epi, uv)
                     continue
-                cost = gap + (NEAR_MM * math.dist(P, last_P) if last_P is not None else 0)
+                cost = gap / gap_scale(P[2]) + (NEAR_MM * math.dist(P, last_P) if last_P is not None else 0)
                 if best is None or cost < best[0]:
                     best = (cost, P, gap, epi, uv)
         if best is not None:
@@ -285,7 +301,22 @@ class FastAim:
         wd = wx * dx + wy * dy + wz * dz
         return wx - wd * dx, wy - wd * dy, wz - wd * dz
 
+    MAX_ANGLE = 0.3       # rad, mirror; the DAC's 0..10 V reach ~0.17
+
     def angles_for(self, P, guess=(0.0, 0.0)):
+        """Mirror angles for P, solved from `guess` (the last angles); nan if there is no usable
+        solution. The miss is zero on the whole beam line, so the solver also has solutions with a
+        mirror turned ~90 deg (beam backwards or far outside the DAC range); once there, every
+        later solve started from them stayed there and the galvo sat at a DAC limit (2026-12-02,
+        after a wild coasting prediction). Such a result is solved again from (0, 0)."""
+        t = self._solve(P, guess)
+        if not (np.all(np.isfinite(t)) and max(abs(t[0]), abs(t[1])) < self.MAX_ANGLE):
+            t = self._solve(P, (0.0, 0.0))
+            if not (np.all(np.isfinite(t)) and max(abs(t[0]), abs(t[1])) < self.MAX_ANGLE):
+                return np.array([math.nan, math.nan])
+        return t
+
+    def _solve(self, P, guess):
         px, py, pz = (float(c) for c in P)
         t1, t2 = float(guess[0]), float(guess[1])
         for _ in range(30):
@@ -330,7 +361,7 @@ class AsyncWriter:
 
 
 class TrackGalvo(Galvo):
-    """galvo_move.Galvo (same ramp) whose position file is overwritten in place after each move,
+    """galvo_move.Galvo (same single-update move) whose position file is overwritten in place after each move,
     one fixed-length write instead of a new file each time (~1.5 ms on the Pi 4B), from a
     background thread (AsyncWriter). close() leaves the file as galvo_move writes it."""
 
@@ -685,15 +716,17 @@ def zero_galvo(stream, galvo, cal, S, span, max_mrad, lo, hi):
     for vx, vy, mA, mB in seen:                       # camera A = Pi 3B, camera B = Pi 4B
         Pt, gap = S.triangulate(full(mA[0]), full(mA[1]), full(mB[0]), full(mB[1]))
         res.append((vx, vy, Pt.reshape(3), float(np.squeeze(gap))))
-    med = float(np.median([r[3] for r in res]))
+    # gap limit 5 mm up to 1 m, scaled by depth beyond (gap_scale): the wall at 2.5 m gave a
+    # median of 6 mm (~2 px) and the zero failed every time
+    med = float(np.median([r[3] / gap_scale(r[2][2]) for r in res]))
     if med > 5.0:
-        return None, rows + [f"zero: the laser spots don't fit the stereo calibration (median ray gap {med:.0f} mm): "
+        return None, rows + [f"zero: the laser spots don't fit the stereo calibration (median ray gap {med:.0f} mm at 1 m): "
                              f"image orientation (aimcam sets hflip = vflip = 0), a moved camera, or the cameras on "
                              f"the wrong Pis; redo the stereo step (calibration.md step 1) if a camera moved"]
     V, P, S_dir = [], [], []
     for vx, vy, Pt, gap in res:
-        if gap > 5.0:
-            rows.append(f"  code {vx:.2f} {vy:.2f}: rays miss by {gap:.1f} mm, spot not used")
+        if gap > 5.0 * gap_scale(Pt[2]):
+            rows.append(f"  code {vx:.2f} {vy:.2f}: rays miss by {gap:.1f} mm at {Pt[2]:.0f} mm, spot not used")
             continue
         V.append((vx, vy))
         P.append(Pt)
@@ -745,13 +778,13 @@ def main():
     ap.add_argument("--duration", type=float, default=0, help="s of tracking (0 = until stopped)")
     ap.add_argument("--fps", type=float, default=400, help="frame rate of both cameras (aimcam_crop -f; the Pi 3B's script must match)")
     ap.add_argument("--range", default="0.5,9.5", help="DAC limits, V")
-    ap.add_argument("--max-step", type=float, default=0.5, help="largest DAC change per frame, V")
-    ap.add_argument("--max-gap", type=float, default=10.0, help="largest distance between the two rays, mm")
+    ap.add_argument("--max-step", type=float, default=0, help="largest DAC change per frame, V (0 = no limit)")
+    ap.add_argument("--max-gap", type=float, default=10.0, help="largest distance between the two rays, mm (up to 1 m depth; scaled by depth / 1 m beyond)")
     ap.add_argument("--max-epi", type=float, default=6.0, help="largest epipolar error of a blob pair, px (1280x800)")
     ap.add_argument("--depth", default="200,6000", help="accepted distance from camera A, mm")
     ap.add_argument("--k", type=int, default=5, help="blobs per camera and frame to match (aimcam_crop -k)")
     ap.add_argument("--q", type=float, default=1e10, help="filter: white-jerk PSD, mm^2/s^5")
-    ap.add_argument("--meas-mm", default="1,1,3", help="filter: measurement error X,Y,Z (Z = depth), mm")
+    ap.add_argument("--meas-mm", default="1,1,3", help="filter: measurement error X,Y,Z (Z = depth), mm, up to 1 m (beyond: X,Y grow with depth, Z with depth^2)")
     ap.add_argument("--lead-ms", type=float, default=None, help="use this D instead of the delay test, ms")
     ap.add_argument("--hold", type=float, default=0.5, help="aim this many frame periods after the command shows")
     ap.add_argument("--no-predict", action="store_true", help="aim at the measured position, like follow3d.py")
@@ -858,7 +891,19 @@ def main():
                 print("zero failed and --zero-required: stopping", file=sys.stderr)
                 return
             else:
-                print("zero failed: aiming with the calibration's offsets", file=sys.stderr)
+                # the offsets drift (0.2 V = 11 mrad over the evening of 2026-12-02): the last good
+                # zero is closer than the calibration's
+                zs = sorted(glob.glob(os.path.expanduser("~/runs/galvo_zero_*.json")))
+                try:
+                    z = json.load(open(zs[-1]))
+                    if z.get("source") != a.calib:
+                        raise ValueError(f"made with {z.get('source')}")
+                    cal.offset = np.array(z["offset_V"], float)
+                    print(f"zero FAILED: aiming with the last good zero, {zs[-1]} (offsets {cal.offset[0]:.4f} "
+                          f"{cal.offset[1]:.4f} V); see the zero lines above", file=sys.stderr)
+                except (IndexError, OSError, KeyError, ValueError) as e:
+                    print(f"zero FAILED: aiming with the calibration's offsets (no last zero: {e}); "
+                          f"see the zero lines above", file=sys.stderr)
             sys.stderr.flush()
         aim = FastAim(cal.g)
         if not a.no_bg:
@@ -912,6 +957,7 @@ def main():
                         row.update(P=P, used=1)
                         n_used += 1
                         last_P, last_P_t = P, now
+                        kf.r = meas_at(meas, P[2])
                         # filter: a jump of > 7 sigma (and 30 mm) is an outlier, three in a row restart it
                         if kf.n == 0 or t_meas - kf.t > RESET_US:
                             kf.reset(t_meas, P)
@@ -944,7 +990,7 @@ def main():
                     src, f_src, dst, f_dst = ("A", fA, "B", fB) if turn == 0 else ("B", fB, "A", fA)
                     su_, sv_ = (f_src["tu"], f_src["tv"]) if f_src["trk"] else (ca if src == "A" else cb)[0]
                     try:
-                        seg = view_ray(S, src, su_, sv_, max(zlo, 300.0), min(zhi, 3000.0))
+                        seg = view_ray(S, src, su_, sv_, max(zlo, 300.0), zhi)
                         cmd.line(dst, seg, 10 + max(f_dst["tr"], 6.0), now)
                         n_lines += 1
                     except (ValueError, FloatingPointError):
@@ -971,26 +1017,31 @@ def main():
                     else:
                         t_aim = t_cmd + D + a.hold * period_us
                         Pa, _ = kf.at(t_aim)
-                    tt = aim.angles_for(Pa, guess=last_t)
-                    cur = (galvo.x, galvo.y)
-                    V = cal.codes(*tt, last_s)
-                    for _ in range(2):
-                        s_ = [int(np.sign(V[c] - cur[c])) or last_s[c] for c in (0, 1)]
-                        V = cal.codes(*tt, s_)
-                    tx, ty = min(max(V[0], lo), hi), min(max(V[1], lo), hi)
-                    step = max(abs(tx - galvo.x), abs(ty - galvo.y))
-                    if step > a.max_step:
-                        k = a.max_step / step
-                        tx, ty = galvo.x + (tx - galvo.x) * k, galvo.y + (ty - galvo.y) * k
-                    if step > 0.002 and np.all(np.isfinite([tx, ty])):
-                        last_s = [int(np.sign(tx - galvo.x)) or last_s[0], int(np.sign(ty - galvo.y)) or last_s[1]]
-                        tw = time.monotonic_ns() // 1000
-                        galvo.move(tx, ty)
-                        t_done = time.monotonic_ns() // 1000
-                        w_dac = 0.9 * w_dac + 0.1 * (t_done - tw)
-                        n_aimed += 1
-                        row.update(aimP=Pa, lead=(t_aim - t_meas) / 1000, t_cmd=t_done)
-                        leads.append((t_aim - t_meas) / 1000)
+                    # a coasting prediction can leave the room (2026-12-02: 200 mm behind the
+                    # cameras): don't aim there
+                    if not zlo <= Pa[2] <= zhi:
+                        Pa = row["P"] if row["P"] is not None else None
+                    tt = aim.angles_for(Pa, guess=last_t) if Pa is not None else np.array([math.nan, math.nan])
+                    if np.all(np.isfinite(tt)):            # no usable solution: leave the galvo where it is
+                        cur = (galvo.x, galvo.y)
+                        V = cal.codes(*tt, last_s)
+                        for _ in range(2):
+                            s_ = [int(np.sign(V[c] - cur[c])) or last_s[c] for c in (0, 1)]
+                            V = cal.codes(*tt, s_)
+                        tx, ty = min(max(V[0], lo), hi), min(max(V[1], lo), hi)
+                        step = max(abs(tx - galvo.x), abs(ty - galvo.y))
+                        if a.max_step > 0 and step > a.max_step:
+                            k = a.max_step / step
+                            tx, ty = galvo.x + (tx - galvo.x) * k, galvo.y + (ty - galvo.y) * k
+                        if step > 0.002 and np.all(np.isfinite([tx, ty])):
+                            last_s = [int(np.sign(tx - galvo.x)) or last_s[0], int(np.sign(ty - galvo.y)) or last_s[1]]
+                            tw = time.monotonic_ns() // 1000
+                            galvo.move(tx, ty)
+                            t_done = time.monotonic_ns() // 1000
+                            w_dac = 0.9 * w_dac + 0.1 * (t_done - tw)
+                            n_aimed += 1
+                            row.update(aimP=Pa, lead=(t_aim - t_meas) / 1000, t_cmd=t_done)
+                            leads.append((t_aim - t_meas) / 1000)
                     if np.all(np.isfinite(tt)):
                         last_t = tt
                 if fA["sst"] == 0 and fB["sst"] == 0 and not stale:

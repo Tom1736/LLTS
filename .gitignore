@@ -1,3 +1,4 @@
 recordings/
 .DS_Store
 tools/sync/results/
+__pycache__/

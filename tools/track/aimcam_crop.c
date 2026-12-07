@@ -1,5 +1,12 @@
 // aimcam_crop: aimcam (tools/track/aimcam.c) with a moving sensor window. Copy of aimcam with
-// the same detector (track.c's rule, -V 2) and the same frame lines, plus:
+// the same frame lines and aimcam's detector (-V 2) tuned for distance (v3, detect_ref.py), plus:
+//
+// Detector v3 (2026-12-02): the ball at 2-3 m is only ~30-70 px, and much of a dim wall was blind.
+//   Thresholds are ratios above the black level (-b, 4): thr = black + (bg - black) * 50 %, the
+//   darkness test too (average below -d 0.8 of the thresholds, above black); blind only where the
+//   background is less than V3_SIG_MIN above black; blobs from -m 12 px (cores V3_CORE_NMIN).
+//   On recordings/ball_20261202 the ball is among the blobs in 77-98 % of frames at 0.5-2.5 m
+//   (v2: 0 % beyond 1.5 m).
 //
 // Band: the OV9281 reads only a band of h rows (full width) of the 640x400 skipping mode. The
 //   frame period stays fixed (VTS, for the frame sync); a band only shortens the readout and the
@@ -301,8 +308,6 @@ static int band_y0 = 0, band_y1 = H;              // rows of the current frame
 #define V2_SPOT_R 30
 #define V2_SPOT_NMIN 150
 #define V2_CORE_RATIO 35
-#define V2_CORE_THR_MIN 10
-#define V2_CORE_NMIN 150
 #define V2_CORE_SPOT_NMIN 75
 #define V2_MERGE_R 15
 #define V2_STREAK_RATIO 80
@@ -315,12 +320,13 @@ static int band_y0 = 0, band_y1 = H;              // rows of the current frame
 #define V2_STREAK_FILL_MIN 0.7
 #define V2_STREAK_FILL_MAX 1.2
 #define V2_STREAK_CONTRAST 6.0
-#define TC_THR_MIN 15
+#define V3_SIG_MIN 10              // background less than this above black: blind
+#define V3_CORE_NMIN 8
 static double spot_x = -1, spot_y = -1;
 static uint16_t stamp[FS], cur;
 static int32_t stack[FS];
-static int nmin = 300, black = 0, verbose, spot_target;
-static float dark_max = 0.7f;
+static int nmin = 12, black = 4, verbose, spot_target;
+static float dark_max = 0.8f;
 #define KMAX 8
 static int kmax = 1;
 
@@ -376,9 +382,10 @@ static void v2_pass(const uint8_t *p, const uint8_t *map, int nmin_, int spot_nm
             for (int i = y * W + xs; i < y * W + xs + 32; i++) {
                 if (p[i] >= map[i] || stamp[i] == cur) continue;
                 blob_t b = fill(p, i);
-                uint32_t need = (uint32_t)(b.touch ? spot_nmin : nmin_);
+                uint32_t need = (uint32_t)(b.touch && spot_nmin < nmin_ ? spot_nmin : nmin_);
                 if (b.n < need || b.n > V2_NMAX) continue;
-                if ((double)b.sp >= (double)b.st * (double)dark_max) continue;
+                double nb = (double)b.n * black;          // darkness test above the black level
+                if ((double)b.sp - nb >= ((double)b.st - nb) * (double)dark_max) continue;
                 double u = (double)b.sx / b.n, v = (double)b.sy / b.n;
                 if (merge) {
                     int near = 0;
@@ -428,7 +435,7 @@ static void v2_streaks(const uint8_t *p) {
 static void v2_detect(const uint8_t *p) {
     ndet = 0;
     v2_pass(p, thr_map, nmin, V2_SPOT_NMIN, 1, 0);
-    v2_pass(p, thr2_map, V2_CORE_NMIN, V2_CORE_SPOT_NMIN, 2, 1);
+    v2_pass(p, thr2_map, V3_CORE_NMIN, V2_CORE_SPOT_NMIN, 2, 1);
     if (!ndet) v2_streaks(p);
     for (int i = 1; i < ndet; i++) {
         det_t d = dets[i];
@@ -438,7 +445,7 @@ static void v2_detect(const uint8_t *p) {
     }
 }
 
-// Thresholds from bg_img (track.c's rule, -V 2: bright mask filled from the wall around it).
+// Thresholds from bg_img (v3: ratios above black; bright mask filled from the wall around it).
 static void make_thresholds(int ratio) {
     static uint8_t bright[FS], rowmax[FS];
     for (int i = 0; i < FS; i++) bright[i] = bg_img[i] >= BRIGHT;
@@ -482,9 +489,9 @@ static void make_thresholds(int ratio) {
                 if (n > 0) { bg = (int)((t + n / 2) / n); filled++; }
                 else off = 1;
             }
-            int t1 = bg * ratio / 100, t2 = bg * V2_CORE_RATIO / 100;
-            thr_map[i] = off || t1 < TC_THR_MIN ? 0 : t1;
-            thr2_map[i] = off || t2 < V2_CORE_THR_MIN ? 0 : t2;
+            int sig = bg - black, dim = off || sig < V3_SIG_MIN;
+            thr_map[i] = dim ? 0 : black + sig * ratio / 100;
+            thr2_map[i] = dim ? 0 : black + sig * V2_CORE_RATIO / 100;
             thr3_map[i] = thr_map[i] ? bg * V2_STREAK_RATIO / 100 : 0;
             blind += !thr_map[i];
         }
@@ -668,7 +675,6 @@ int main(int argc, char **argv) {
             fprintf(stderr, "usage: see the comment at the top of aimcam_crop.c\n");
             return 1;
     }
-    (void)black;
     // frame period, VTS range: the sync may shorten a frame by FS_SLACK lines; every band must fit
     int vts_nom = (int)lround(1e6 / fps / LINE_US - 0.95);
     int vts_lo = vts_nom - (use_sync ? FS_SLACK : 0);
@@ -769,8 +775,9 @@ int main(int argc, char **argv) {
     if (hh > 0) hts = hh;
     sched[0] = (sched_t){0, 0, H, H + VBLANK_MIN};
     nsched = 1;
-    printf("# 640x400 band mode @ %.2f fps (VTS %d, %d..%d), exposure %d lines (%.2f ms), gain %d, dark below %d%% of background, "
-           "min %d px\n", 1e6 / ((vts_nom + 0.95) * LINE_US), vts_nom, vts_lo, vts_hi, expo, expo * LINE_US / 1000, gain, ratio, nmin);
+    printf("# 640x400 band mode @ %.2f fps (VTS %d, %d..%d), exposure %d lines (%.2f ms), gain %d, dark below %d%% of background "
+           "above black %d, min %d px, dark max %.2f\n", 1e6 / ((vts_nom + 0.95) * LINE_US), vts_nom, vts_lo, vts_hi, expo,
+           expo * LINE_US / 1000, gain, ratio, black, nmin, dark_max);
     printf("# band %d..%d rows, search %d rows in %d positions, margin %.0f px, jerk PSD %.3g px^2/s^5, lost after %.0f ms; "
            "flicker phases %d\n", hmin, hmax, hsearch, npos, margin, kf_q, lost_ms, nph);
     printf("# learning the background (band sweep, %d samples per row and flicker phase): keep the object out of view\n", CALIB_N);

@@ -188,5 +188,5 @@ From the fast rig's logs (galvo move times and frame times on the Pi 4's clock, 
 Takeaways:
 - **The calibration rig is fine as is;** latency only shifts the matching window.
 - **For tracking, the libcamera path costs ~5–8 ms of buffering on top of the readout.** The direct V4L2 path from the crop evaluation (ROI, `roi_test.c`) avoids it: ~1.85 ms from exposure to packet. Use that for the loop.
-- **The galvo ramp is a design choice:** at the current 0.1 V/update a 4 V jump takes 10 ms. The mirrors settled without overshoot even at that rate, so a faster ramp (the other scripts allow 1 V/ms) is worth testing for the loop.
+- **The galvo ramp is a design choice:** at the current 0.1 V/update a 4 V jump takes 10 ms. The mirrors settled without overshoot even at that rate, so a faster ramp (the other scripts allow 1 V/ms) is worth testing for the loop. *2026-12-02:* the ramp was removed from `galvo_move.py` (tracker, zero, `galvo_path.py`): each move is now one DAC update straight to the target, and `follow3d_crop.py`'s `--max-step` is off by default. `galvod.py` (calibration rig) still ramps.
 - The loop's lead time is then roughly: exposure→detection ~2 ms + UART/compute ~0.5 ms + DAC ramp (step-dependent, 1–10 ms) + mirror settle (< 4 ms) + half the frame period.

@@ -20,6 +20,14 @@ aimcam -P on the same frames, see docs/detection-dev.md).
       - streaks: only if passes 1 and 2 found nothing, a third pass at STREAK_RATIO % looks for
         a fast ball smeared over its path during the exposure: a capsule ~30 % darker than the
         wall, STREAK_W wide, at most STREAK_LMAX long.
+  v3  v2 for distance (aimcam_crop since 2026-12-02): the ball at 2-3 m is only ~30-70 px.
+      - ratios above the sensor's black level BLACK (thr = BLACK + (bg - BLACK) * RATIO %), also
+        in the darkness test; blind only where the background is less than SIG_MIN above black
+        (v2: below 30, half of a dim wall).
+      - blobs need V3_NMIN px (cores V3_CORE_NMIN) instead of 300 / 150, and an average below
+        V3_DARK_MAX of their thresholds (above black).
+      Measured on recordings/ball_20261202 (ball on a string, 0.5-2.5 m): ball among the blobs in
+      77-98 % of frames at every distance; v2 0 % beyond 1.5 m.
 
 Blobs: (u, v, n, darkness, kind), kind 1/2/3 = pass; darkest first, at most k.
 usage as a tool:
@@ -43,6 +51,9 @@ SPOT_R, SPOT_NMIN = 30, 150
 CORE_RATIO, CORE_THR_MIN, CORE_NMIN, CORE_SPOT_NMIN, MERGE_R = 35, 10, 150, 75, 15
 STREAK_RATIO, STREAK_NMIN, STREAK_NMAX = 80, 300, 4000
 STREAK_ELONG, STREAK_W, STREAK_LMAX, STREAK_FILL, STREAK_CONTRAST = 2.0, (18, 40), 100, (0.7, 1.2), 6.0
+# v3 (aimcam_crop)
+BLACK, SIG_MIN, V3_NMIN, V3_CORE_NMIN = 4, 10, 12, 8
+V3_DARK_MAX = float(np.float32(0.8))
 
 
 def box_sum(a, r):
@@ -66,6 +77,7 @@ class Background:
         bright = bg >= BRIGHT
         near = ndimage.maximum_filter(bright.astype(np.uint8), size=2 * MASK_R + 1, mode="constant") > 0
         self.near = near
+        self.black = BLACK if version >= 3 else 0
         if version >= 2:
             valid = (~near).astype(np.int64)
             cnt = box_sum(valid, FILL_R)
@@ -76,15 +88,21 @@ class Background:
         else:
             self.bg = bg
             off = near
-        t1 = self.bg * RATIO // 100
-        self.thr = np.where(off | (t1 < THR_MIN), 0, t1)
-        t2 = self.bg * CORE_RATIO // 100
-        self.thr2 = np.where(off | (t2 < CORE_THR_MIN), 0, t2)
+        if version >= 3:
+            sig = self.bg - BLACK
+            blind = off | (sig < SIG_MIN)
+            self.thr = np.where(blind, 0, BLACK + sig * RATIO // 100)
+            self.thr2 = np.where(blind, 0, BLACK + sig * CORE_RATIO // 100)
+        else:
+            t1 = self.bg * RATIO // 100
+            self.thr = np.where(off | (t1 < THR_MIN), 0, t1)
+            t2 = self.bg * CORE_RATIO // 100
+            self.thr2 = np.where(off | (t2 < CORE_THR_MIN), 0, t2)
         self.thr3 = np.where(self.thr > 0, self.bg * STREAK_RATIO // 100, 0)
         self.version = version
 
 
-def _blobs(img, thr, spot, nmin, spot_nmin, nmax):
+def _blobs(img, thr, spot, nmin, spot_nmin, nmax, black=0, dark_max=DARK_MAX):
     dark = img < thr
     lab, n = ndimage.label(dark)
     if n == 0:
@@ -104,10 +122,10 @@ def _blobs(img, thr, spot, nmin, spot_nmin, nmax):
         touch = np.zeros(n, bool)
     out = []
     for i in range(n):
-        need = spot_nmin if (spot_nmin and touch[i]) else nmin
+        need = spot_nmin if (spot_nmin and touch[i] and spot_nmin < nmin) else nmin
         if cnt[i] < need or (nmax and cnt[i] > nmax):
             continue
-        if sp[i] >= st[i] * DARK_MAX:
+        if sp[i] - cnt[i] * black >= (st[i] - cnt[i] * black) * dark_max:
             continue
         out.append([sx[i] / cnt[i], sy[i] / cnt[i], int(cnt[i]), int(st[i] - sp[i])])
     return out
@@ -146,8 +164,10 @@ def detect(img, b, spot=None, k=5):
     if b.version < 2:
         out = [x + [1] for x in _blobs(img, b.thr, None, NMIN, 0, 0)]
     else:
-        out = [x + [1] for x in _blobs(img, b.thr, spot, NMIN, SPOT_NMIN, NMAX)]
-        for x in _blobs(img, b.thr2, spot, CORE_NMIN, CORE_SPOT_NMIN, NMAX):
+        v3 = b.version >= 3
+        dm = V3_DARK_MAX if v3 else DARK_MAX
+        out = [x + [1] for x in _blobs(img, b.thr, spot, V3_NMIN if v3 else NMIN, SPOT_NMIN, NMAX, b.black, dm)]
+        for x in _blobs(img, b.thr2, spot, V3_CORE_NMIN if v3 else CORE_NMIN, CORE_SPOT_NMIN, NMAX, b.black, dm):
             if all((x[0] - a[0]) ** 2 + (x[1] - a[1]) ** 2 > MERGE_R ** 2 for a in out if a[4] == 1):
                 out.append(x + [2])
         if not out:

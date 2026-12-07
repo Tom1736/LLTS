@@ -62,6 +62,18 @@ Hand labels would be the next step for finer work.
 
 All of this is `aimcam -T -V 2`, the default. `-V 1` is the old rule exactly. The constants are `V2_*` in aimcam.c and the matching names in detect_ref.py.
 
+**v3 for distance (aimcam_crop, 2026-12-02).** At 2–3 m the ball is only 30–70 px (8 px across). v2 found it in 0 % of frames beyond 1.5 m: blobs needed 300 / 150 px, and a background below grey 30 was blind (half of the dim wall). v3 changes three things:
+- Thresholds are ratios above the black level, 4 at 640x400: `thr = 4 + (bg − 4) × 50 %`. The darkness test uses the same rule, with a limit of 0.8.
+- Only background less than 10 above black is blind.
+- Blobs need 12 px (cores: 8).
+
+Tested on `recordings/ball_20261202` (ball on a string, 0.5–2.5 m, `tools/record_ball.sh`):
+- The ball is among the blobs in 98 / 91 / 90 / 87 % of frames at < 1 / 1–1.5 / 1.5–2 / 2–2.6 m.
+- About 4 other blobs per frame, mostly the person holding the string.
+- Live on the Pi 4B with an empty scene: no blobs, 0.74 ms per frame.
+
+follow3d_crop scales the ray-gap limit and the filter's measurement error with depth beyond 1 m. `detect_ref.py` has it as version 3. aimcam_crop has no replay, so C and Python were not compared frame by frame.
+
 **Tried and dropped:**
 - **Ratio 60 % instead of 50 %:** 463 of 1399 tracked frames lost, because the ball merges with shadows.
 - **Growing blobs through the laser glow:** the ball merged with barely-dark pixels around the spot and failed the darkness test. 66 frames lost.

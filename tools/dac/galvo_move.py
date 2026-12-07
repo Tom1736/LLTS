@@ -1,17 +1,19 @@
 #!/usr/bin/env python3
-"""Move the galvo to fixed DAC voltages (0-10 V range), ramped, and leave it there.
+"""Move the galvo to fixed DAC voltages (0-10 V range) and leave it there.
 
 DAC 5 V / 5 V is the galvo centre (0 V at the galvo, through the analog stage, see
 docs/galvo-analog-stage.md). Channel 0 = X, channel 1 = Y.
 
-Ramp: at most STEP_V per DAC update (two I2C messages, ~4500 updates/s on the Pi 4B, so
-~0.45 V/ms), so the galvo never sees a jump. To ramp, the script must know where the DAC is:
-the GP8403 can't be read back. The last position is kept in POS_FILE together with the boot
+No ramp (since 2026-12-02): each move is one DAC update (two I2C messages, ~0.2 ms on the
+Pi 4B) straight to the target; the galvo drivers handle the jump. Before that, moves were ramped
+at 0.1 V per update (~0.45 V/ms), which made the tracker visibly slow to catch a fast object.
+The script still keeps track of where the DAC is (the GP8403 can't be read back), for --where
+and for callers that need the direction of the last move (hysteresis). The last position is kept in POS_FILE together with the boot
 id; after a reboot the DAC is at its power-up value, 0 V / 0 V, and the file is ignored.
 The other galvo scripts end at 0 V without updating POS_FILE: after running one of them, pass
 --from 0 0 once.
 
-usage: galvo_move.py X Y            ramp to DAC X, Y volts (0..10), then exit (outputs stay)
+usage: galvo_move.py X Y            move to DAC X, Y volts (0..10), then exit (outputs stay)
        galvo_move.py --serve        read "X Y" lines on stdin, answer "ok X Y" once each move
                                     has settled; "q" or end of input quits
        galvo_move.py --where        print the position from POS_FILE
@@ -28,7 +30,6 @@ import gp8403
 
 POS_FILE = os.path.expanduser("~/.llts_galvo_pos")
 POWER_UP = (0.0, 0.0)          # GP8403 output after power-up
-STEP_V = 0.1                   # max change per DAC update
 LIMIT_V = 10.0                 # 0-10 V range; gp8403 caps it again
 
 
@@ -70,16 +71,12 @@ class Galvo:
         self.x, self.y = start if start is not None else read_pos()
 
     def move(self, x, y):
-        """Ramp from the current position to (x, y). The position is saved even if interrupted."""
+        """Jump from the current position to (x, y) in one DAC update. The position is saved."""
         x, y = check(x), check(y)
-        x0, y0 = self.x, self.y
-        n = max(1, int(max(abs(x - x0), abs(y - y0)) / STEP_V + 0.999))
         try:
-            for i in range(1, n + 1):
-                nx, ny = x0 + (x - x0) * i / n, y0 + (y - y0) * i / n
-                self.dac.set_xy(nx, ny)
-                self.x, self.y = nx, ny
-                self.dac.refresh_range()
+            self.dac.set_xy(x, y)
+            self.x, self.y = x, y
+            self.dac.refresh_range()
         finally:
             self.save()
 

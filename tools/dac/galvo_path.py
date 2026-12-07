@@ -2,14 +2,14 @@
 """Move the galvo along a known path and log every DAC write: a moving laser spot as a test target
 with ground truth (aimcam_crop -L follows the spot).
 
-The DAC is written every --dt ms (one I2C update each, at most STEP_V per update like galvo_move),
-starting and ending with galvo_move's ramp at the centre. Log: t_us (CLOCK_MONOTONIC after the
+The DAC is written every --dt ms (one I2C update each, straight to the path's point, no ramp
+since 2026-12-02), starting and ending at the centre. Log: t_us (CLOCK_MONOTONIC after the
 write, the clock of the V4L2 timestamps), x, y (DAC volts).
 Shapes, around --center, amplitude --amp V:
   vsine  DAC X (moves the spot vertically in the images), sine at --freq Hz
   hsine  DAC Y (horizontally)
   circle both, 90 deg apart
-  steps  DAC X jumps between centre - amp and centre + amp every 1 / (2 freq) s (ramped by STEP_V)
+  steps  DAC X jumps between centre - amp and centre + amp every 1 / (2 freq) s (real jumps, one DAC update)
 Laser safety: the beam moves within --amp of the centre; keep faces out of that area.
 
 usage: galvo_path.py SHAPE [--amp V] [--freq HZ] [--dur S] [--center X,Y] [--dt MS] [--log file.csv]
@@ -22,7 +22,7 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from galvo_move import STEP_V, Galvo  # noqa: E402
+from galvo_move import Galvo  # noqa: E402
 
 
 def _exit(signum, frame):
@@ -58,7 +58,7 @@ def main():
     g = Galvo()
     log = []
     try:
-        g.move(*target(0.0))                       # ramped to the start
+        g.move(*target(0.0))                       # to the start
         time.sleep(0.05)
         t0 = time.monotonic()
         nxt = t0
@@ -68,18 +68,14 @@ def main():
             if t > a.dur:
                 break
             tx, ty = target(t)
-            dx, dy = tx - g.x, ty - g.y
-            k = max(abs(dx), abs(dy)) / STEP_V
-            if k > 1:                              # the DAC never jumps more than STEP_V
-                dx, dy = dx / k, dy / k
-            g.dac.set_xy(g.x + dx, g.y + dy)
-            g.x, g.y = g.x + dx, g.y + dy
+            g.dac.set_xy(tx, ty)
+            g.x, g.y = tx, ty
             log.append((time.monotonic_ns() // 1000, g.x, g.y))
             nxt += a.dt / 1000
             while time.monotonic() < nxt:
                 pass
     finally:
-        g.move(cx, cy)                             # ramped back, position saved
+        g.move(cx, cy)                             # back to the centre, position saved
         g.close()
         with open(a.log, "w") as f:
             f.write("t_us,x,y\n")

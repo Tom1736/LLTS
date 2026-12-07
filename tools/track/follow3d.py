@@ -233,7 +233,7 @@ class AsyncWriter:
 
 
 class TrackGalvo(Galvo):
-    """galvo_move.Galvo (same ramp) whose position file is overwritten in place after each move,
+    """galvo_move.Galvo (same single-update move) whose position file is overwritten in place after each move,
     one fixed-length write instead of a new file each time (~1.5 ms on the Pi 4B), from a
     background thread (AsyncWriter). close() leaves the file as galvo_move writes it."""
 
@@ -621,7 +621,7 @@ def main():
         cam.terminate()                                  # aimcam stops; it writes out its recording queue
         if not a.no_aim:
             try:
-                galvo.move(5.0, 5.0)                     # park at the centre, ramped
+                galvo.move(5.0, 5.0)                     # park at the centre
             except Exception as e:                       # noqa: BLE001  (still close the DAC)
                 print(f"could not park the galvo: {e}", file=sys.stderr)
         galvo.close()
