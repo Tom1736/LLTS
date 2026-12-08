@@ -124,4 +124,14 @@ static inline int fs_frame(fsync_t *s, int64_t ts_abs, uint32_t seq, fs_label_t 
     return v_c;
 }
 
+// Time from the reference edge a frame belongs to (the edge fs_frame labels it with) to the frame's
+// timestamp, ns; -1 without a reference. Both Pis see the same physical edge, so a receiver puts
+// another Pi's frame on its own clock as  own edge time + this  (follow3d_dual.py).
+static inline double fs_since_edge_ns(const fsync_t *s, int64_t ts_abs) {
+    if (!(s->nedge >= 4 && ts_abs - s->last_edge < 3 * s->tp_hat)) return -1;
+    double T = s->tp_hat / s->N, d = (ts_abs - s->t0) - s->e_hat - s->off;
+    int64_t m = (int64_t)floor(d / T + 0.5), k = (int64_t)floor((double)m / s->N);
+    return (double)(ts_abs - s->t0) - (s->e_hat + k * s->tp_hat);
+}
+
 #endif

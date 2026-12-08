@@ -90,18 +90,29 @@ function analyse(p) {
   for (let i = 0; i < g.length; i += 7) sum += g[i];
   return [s / n, sum / (g.length / 7)];
 }
+// one frame: ?n= is the last frame number seen, so live.py answers at once if a newer one exists
+function get(host, n) {
+  const t = performance.now(), ac = new AbortController(), to = setTimeout(() => ac.abort(), 5000);
+  return fetch(`http://${host}:8000/frame.jpg?n=${n}&t=${Date.now()}`, {cache: 'no-store', signal: ac.signal})
+    .then(async r => {
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      const blob = await r.blob();
+      return {n: +r.headers.get('X-Frame') || 0, blob, ms: performance.now() - t};
+    }).finally(() => clearTimeout(to));
+}
 async function poll(c) {
+  // the next frame is requested while the current one is drawn
+  let last = 0, next = null, nextHost = '';
   for (;;) {
     const host = $('h' + c).value.trim();
     try {
-      const t = performance.now(), ac = new AbortController(), to = setTimeout(() => ac.abort(), 5000);
-      const r = await fetch(`http://${host}:8000/frame.jpg?${Date.now()}`, {cache: 'no-store', signal: ac.signal});
-      if (!r.ok) throw new Error('HTTP ' + r.status);
-      const blob = await r.blob(); clearTimeout(to);
+      if (nextHost !== host) { next = null; last = 0; }
+      const f = await (next || get(host, last));
+      last = f.n; next = get(host, last); nextHost = host; next.catch(() => {});
       // live.py waits up to 2 s for a new frame and then sends the old one: a slow answer means
       // the camera stopped delivering (dmesg "stream on failed": reboot that Pi)
-      const stale = performance.now() - t > 1800;
-      const p = pixels(await createImageBitmap(blob));
+      const stale = f.ms > 1800;
+      const p = pixels(await createImageBitmap(f.blob));
       const [s, br] = analyse(p);
       img[c] = p; sharp[c] = s; peak[c] = Math.max(peak[c], s);
       $('s' + c).textContent = s.toFixed(1); $('m' + c).textContent = peak[c].toFixed(1);
@@ -111,6 +122,7 @@ async function poll(c) {
       if (now - t0[c] > 1000) { $('f' + c).textContent = (cnt[c] * 1000 / (now - t0[c])).toFixed(1); cnt[c] = 0; t0[c] = now; }
       if (sharp.A && sharp.B) $('ratio').textContent = (sharp.B / sharp.A).toFixed(2);
     } catch (e) {
+      next = null;
       $('e' + c).textContent = `keine Bilder von ${host}:8000 (läuft live.py?)`;
       await new Promise(r => setTimeout(r, 1000));
     }
