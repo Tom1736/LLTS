@@ -4,12 +4,22 @@
 Runs rpicam-vid as an MJPEG source and serves the newest frame at /frame.jpg.
 The page computes a sharpness value (mean squared Laplacian in the centre ROI)
 in the browser, so the Pi only has to encode JPEGs.
-Usage: python3 live.py [width height fps]
+Usage: python3 live.py [width height fps [jpeg-quality]]   (default 1280 800 30 70)
+
+/frame.jpg?n=<last frame number seen> answers at once if a newer frame exists, else waits for
+the next one; the frame number comes back in the X-Frame header. Without n it always waits for
+a new frame (as before). The pages ask for the next frame while they draw the current one, so
+over WLAN the frame rate is limited by the JPEG size. Measured 2026-12-08, both Pis on WLAN
+(2.4 GHz): quality 95 about 5 fps; quality 70 (A ~60 KB, B ~105 KB a frame) 28-30 fps per camera,
+also with both open in dual.html, once WLAN power saving is off (tools/setup/wlan_powersave_off.sh;
+with it on, both together got only 17 and 24 fps). calibrate_pi.sh keeps quality 95.
 """
 import subprocess, sys, threading, time
+from urllib.parse import urlparse, parse_qs
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-W, H, FPS = (sys.argv[1:4] if len(sys.argv) >= 4 else ("1280", "800", "10"))
+W, H, FPS = (sys.argv[1:4] if len(sys.argv) >= 4 else ("1280", "800", "30"))
+QUALITY = sys.argv[4] if len(sys.argv) >= 5 else "70"
 latest = {"jpg": b"", "n": 0, "t": 0.0}
 cond = threading.Condition()
 # set by the calibration capture script on the PC (POST /status), shown on the page
@@ -17,7 +27,7 @@ status = {"json": b"{}"}
 
 
 def capture():
-    cmd = ["rpicam-vid", "-n", "-t", "0", "--codec", "mjpeg", "--quality", "95",
+    cmd = ["rpicam-vid", "-n", "-t", "0", "--codec", "mjpeg", "--quality", QUALITY,
            "--width", W, "--height", H, "--framerate", FPS, "-o", "-"]
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
     buf = b""
@@ -99,10 +109,18 @@ function overlay(w,h){
   x.strokeStyle='rgba(255,255,255,.25)';x.beginPath();
   for(const f of[1/3,2/3]){x.moveTo(w*f,0);x.lineTo(w*f,h);x.moveTo(0,h*f);x.lineTo(w,h*f);}x.stroke();
 }
+// the next frame is requested while the current one is drawn (see /frame.jpg?n= in live.py)
+let last=0,next=null;
+function get(n){
+  return fetch('/frame.jpg?n='+n+'&t='+Date.now(),{cache:'no-store'}).then(async r=>{
+    if(!r.ok)throw new Error('HTTP '+r.status);
+    return {n:+r.headers.get('X-Frame')||0,blob:await r.blob()};});
+}
 async function loop(){
   try{
-    const r=await fetch('/frame.jpg?'+Date.now(),{cache:'no-store'});
-    const b=await createImageBitmap(await r.blob());
+    const f=await (next||get(last));
+    last=f.n;next=get(last);next.catch(()=>{});
+    const b=await createImageBitmap(f.blob);
     if(c.width!==b.width){c.width=b.width;c.height=b.height;}
     if(rot){x.save();x.translate(b.width,b.height);x.rotate(Math.PI);x.drawImage(b,0,0);x.restore();}
     else x.drawImage(b,0,0);
@@ -114,7 +132,7 @@ async function loop(){
     $('fill').style.width=(peak?100*s/peak:0)+'%';$('peak').style.left='100%';
     frames++;const now=performance.now();
     if(now-t0>1000){$('fps').textContent=(frames*1000/(now-t0)).toFixed(1);frames=0;t0=now;}
-  }catch(e){await new Promise(r=>setTimeout(r,500));}
+  }catch(e){next=null;await new Promise(r=>setTimeout(r,500));}
   requestAnimationFrame(loop);
 }
 loop();
@@ -152,15 +170,21 @@ document.body.onclick=()=>{const d=document.documentElement;(d.requestFullscreen
 
 
 class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"   # keep-alive: no new TCP connection (and slow start) per frame
+
     def log_message(self, *a):
         pass
 
     def do_GET(self):
         if self.path.startswith("/frame.jpg"):
+            q = parse_qs(urlparse(self.path).query)
             with cond:
-                n = latest["n"]
-                cond.wait_for(lambda: latest["n"] != n, timeout=2)
-                jpg = latest["jpg"]
+                try:
+                    seen = int(q["n"][0])
+                except (KeyError, ValueError):
+                    seen = latest["n"]
+                cond.wait_for(lambda: latest["n"] != seen, timeout=2)
+                jpg, n = latest["jpg"], latest["n"]
             if not jpg:
                 self.send_error(503, "no frame yet")
                 return
@@ -168,6 +192,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "image/jpeg")
             self.send_header("Cache-Control", "no-store")
             self.send_header("Access-Control-Allow-Origin", "*")   # dual.html reads both Pis' frames
+            self.send_header("Access-Control-Expose-Headers", "X-Frame")
+            self.send_header("X-Frame", str(n))
             self.send_header("Content-Length", str(len(jpg)))
             self.end_headers()
             self.wfile.write(jpg)

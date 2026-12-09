@@ -10,6 +10,7 @@
 # Idempotent: safe to run again. Backs up config.txt and cmdline.txt once per day.
 # usage (from the Mac):  scp tools/setup/pi_setup.sh pi4:/tmp/ && ssh -t pi4 sudo sh /tmp/pi_setup.sh
 #        then reboot:    ssh pi4 sudo reboot
+# WLAN power saving off (live view, UDP links): run tools/setup/wlan_powersave_off.sh the same way.
 set -e
 [ "$(id -u)" = 0 ] || { echo "run with sudo" >&2; exit 1; }
 
