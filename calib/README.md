@@ -62,13 +62,16 @@ Needs: both Pis on, laser on and charged, the head facing a surface both cameras
 
 ## Looking at both cameras
 
-To compare the two cameras live (alignment, sharpness, tilt), run the live view on both Pis and open [tools/calib/dual.html](../tools/calib/dual.html) in a browser on the same network:
+To compare the two cameras live (alignment, sharpness, tilt), one command from the repo folder on the Mac:
 
 ```
-for h in pi4 pi3; do ssh $h 'cd ~/llts/tools/calib && (nohup python3 live.py > /tmp/live.log 2>&1 < /dev/null &)'; done
+tools/calib/compare.sh          # starts the live view on both Pis, checks frames, opens the page (~8 s)
+tools/calib/compare.sh stop     # frees the cameras again; do this before tracking
 ```
 
-Views: side by side with a guide line at the same row, overlay (A red, B cyan), blink. Stop it before tracking (the cameras are busy): `ssh <pi> 'pkill -f "python3 [l]ive"; pkill -x rpicam-vid'`. If the picture freezes and `dmesg` shows `stream on failed`, reboot that Pi.
+It opens [tools/calib/dual.html](../tools/calib/dual.html). Views: side by side with a guide line at the same row, overlay (A red, B cyan), blink, sharpness per camera.
+
+**Focusing a lens: "Fokus-Helfer".** Press the button, choose the camera you are turning (the other one is the reference), then: turn a little (about 1/8 turn), let go, wait 1–2 s. The page tells you whether the picture got sharper or blurrier than before that turn ("✓ Schärfer: weiter so", "✗ Unschärfer: andersherum drehen", "✗ Über das Optimum hinaus: ein Stück zurück", "✓ So scharf wie die Vergleichskamera: fertig"). It measures the edge blur in px (width of edges from the gradient at three scales), which does not depend on brightness, contrast or what is in the picture; it skips frames while the turned camera moves, and frames where the reference camera's value jumps (the scene itself changed, e.g. someone stepped close). A chart shows both values over the last 3 minutes. It needs some edges in view of both cameras (a shelf, a door frame, a poster); keep your hand out of the picture while it measures. Starting it stops a running tracker, since both can't use the cameras at once. If the picture freezes ("Bild steht" on the page, `dmesg` shows `stream on failed`), reboot that Pi and run the command again.
 
 ## Status 2026-12-07
 
