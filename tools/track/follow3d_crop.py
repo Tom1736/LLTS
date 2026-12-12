@@ -58,6 +58,7 @@ from galvo_move import POS_FILE, Galvo, _boot_id, read_pos  # noqa: E402
 from stereo_pair import Pairer, parse_line  # noqa: E402
 from uart_check import open_port  # noqa: E402
 import numpy as np  # noqa: E402
+import jump_guard  # noqa: E402
 import galvo as gmodel  # noqa: E402  (tools/stereo/galvo.py, the two-mirror model)
 import stereo  # noqa: E402
 
@@ -779,6 +780,7 @@ def main():
     ap.add_argument("--fps", type=float, default=400, help="frame rate of both cameras (aimcam_crop -f; the Pi 3B's script must match)")
     ap.add_argument("--range", default="0.5,9.5", help="DAC limits, V")
     ap.add_argument("--max-step", type=float, default=0, help="largest DAC change per frame, V (0 = no limit)")
+    jump_guard.add_args(ap)
     ap.add_argument("--max-gap", type=float, default=10.0, help="largest distance between the two rays, mm (up to 1 m depth; scaled by depth / 1 m beyond)")
     ap.add_argument("--max-epi", type=float, default=6.0, help="largest epipolar error of a blob pair, px (1280x800)")
     ap.add_argument("--depth", default="200,6000", help="accepted distance from camera A, mm")
@@ -809,6 +811,7 @@ def main():
                     help="both cameras' frame lines of every pair (camera B, tab, camera A); '' = off")
     ap.add_argument("aimcam", nargs="*", help="options passed to this Pi's aimcam_crop (after --)")
     a = ap.parse_args()
+    guard = jump_guard.from_args(a)
     lo, hi = (float(v) for v in a.range.split(","))
     zlo, zhi = (float(v) for v in a.depth.split(","))
     if not 0 <= lo < hi <= 10:
@@ -1029,6 +1032,12 @@ def main():
                             s_ = [int(np.sign(V[c] - cur[c])) or last_s[c] for c in (0, 1)]
                             V = cal.codes(*tt, s_)
                         tx, ty = min(max(V[0], lo), hi), min(max(V[1], lo), hi)
+                        if guard is not None:          # flip-flop between far-apart targets: slow down
+                            ne = guard.n_engaged
+                            tx, ty = guard(tx, ty, galvo.x, galvo.y, time.monotonic_ns() // 1000)
+                            if guard.n_engaged != ne:
+                                print("jump guard: aim flip-flops between far-apart targets, galvo slowed "
+                                      "to %g V/s" % (guard.slew_v_us * 1e6), file=sys.stderr, flush=True)
                         step = max(abs(tx - galvo.x), abs(ty - galvo.y))
                         if a.max_step > 0 and step > a.max_step:
                             k = a.max_step / step
@@ -1107,6 +1116,7 @@ def main():
           f"median lead {med(leads)} ms; median ray gap {med(gaps)} mm, median |epipolar| {med([abs(e) for e in epis])} px, "
           f"median spot-object distance {med(misses)} mm; galvo left at {galvo.x:.2f} {galvo.y:.2f}; log {a.log}",
           file=sys.stderr)
+    print(guard.summary() if guard is not None else "jump guard off (--no-jump-guard)", file=sys.stderr)
 
 
 if __name__ == "__main__":

@@ -43,6 +43,7 @@ sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(HERE, "..", "dac"))
 sys.path.insert(0, os.path.join(HERE, "..", "stereo"))
 import numpy as np  # noqa: E402
+import jump_guard  # noqa: E402
 import dual_core as dc  # noqa: E402
 from follow3d_crop import (AsyncWriter, Commander, FastAim, TrackGalvo, delay_test, relearn_background,  # noqa: E402
                            zero_galvo)
@@ -215,6 +216,7 @@ def main():
     ap.add_argument("--a-fps", type=float, default=50, help="camera A's frame rate (slowcam -f on the Pi 3B)")
     ap.add_argument("--range", default="0.5,9.5", help="DAC limits, V")
     ap.add_argument("--max-step", type=float, default=0, help="largest DAC change per frame, V (0 = no limit)")
+    jump_guard.add_args(ap)
     ap.add_argument("--depth", default="200,6000", help="accepted distance from camera A, mm")
     ap.add_argument("--k", type=int, default=5, help="blobs per frame in camera B's lines (fastcam -k)")
     ap.add_argument("--q", type=float, default=1e10, help="filter: white-jerk PSD, mm^2/s^5")
@@ -248,6 +250,7 @@ def main():
                     help="both cameras' frame lines (camera, tab, line); '' = off")
     ap.add_argument("fastcam", nargs="*", help="options passed to this Pi's fastcam (after --)")
     a = ap.parse_args()
+    guard = jump_guard.from_args(a)
     lo, hi = (float(v) for v in a.range.split(","))
     zlo, zhi = (float(v) for v in a.depth.split(","))
     if not 0 <= lo < hi <= 10:
@@ -380,6 +383,12 @@ def main():
                             s_ = [int(np.sign(V[c] - cur[c])) or last_s[c] for c in (0, 1)]
                             V = cal.codes(*tt, s_)
                         tx, ty = min(max(V[0], lo), hi), min(max(V[1], lo), hi)
+                        if guard is not None:          # flip-flop between far-apart targets: slow down
+                            ne = guard.n_engaged
+                            tx, ty = guard(tx, ty, galvo.x, galvo.y, time.monotonic_ns() // 1000)
+                            if guard.n_engaged != ne:
+                                print("jump guard: aim flip-flops between far-apart targets, galvo slowed "
+                                      "to %g V/s" % (guard.slew_v_us * 1e6), file=sys.stderr, flush=True)
                         step = max(abs(tx - galvo.x), abs(ty - galvo.y))
                         if a.max_step > 0 and step > a.max_step:
                             k = a.max_step / step
@@ -443,6 +452,7 @@ def main():
           f"lost {st['lost']}; camera A lines over {', '.join(f'{k} {v}' for k, v in stream.n_via.items()) or '-'} "
           f"(damaged {stream.n_serial_bad}); galvo moves {n_aimed} ({n_coast} without a measurement in that frame); "
           f"median lead {med(leads)} ms; galvo left at {galvo.x:.2f} {galvo.y:.2f}; log {a.log}", file=sys.stderr)
+    print(guard.summary() if guard is not None else "jump guard off (--no-jump-guard)", file=sys.stderr)
 
 
 if __name__ == "__main__":

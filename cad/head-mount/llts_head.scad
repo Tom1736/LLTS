@@ -9,15 +9,25 @@
 //   X = Y = 0 sits under the centre of the lower (X) galvo mirror, which is
 //   also where the beam leaves the upper mirror, i.e. the middle of the system.
 //
+// Laser (2026-12): the battery pointer is replaced by a wired SYD1230 dot module
+// (12 x 35 mm metal body). It sits pressed into `laser_tube`, which is held by two
+// closed rings (`slider_ring`). They go into the same sockets as the old clips, so
+// the head that is already printed stays as it is. Nothing snaps: once glued it stays.
+//
 // Parts to print (export each with `part`):
 //   head        frame with camera pockets, galvo seat and the two laser sockets
-//   slider      laser clip on a blade that slides in a sprung socket, print 2
+//   slider      laser clip on a blade that slides in a sprung socket, print 2 (old pointer)
+//   laser_tube  sleeve for the SYD1230 module, print 1
+//   slider_ring closed ring on a blade for the laser tube, same sockets, print 2
+//   test_laser  front end of the tube and one ring, to check both fits
 //   foot_left, foot_right   wedges that tilt the head up by `pitch`, pegged in
 //   test_*      small pieces to check fits before printing the head
 
 /* [Render] */
 // What to show or export
-part = "assembly"; // [assembly, head, slider, foot_left, foot_right, test_camera, test_galvo, test_socket]
+part = "assembly"; // [assembly, head, slider, laser_tube, slider_ring, foot_left, foot_right, test_camera, test_galvo, test_socket, test_laser]
+// Which laser the assembly shows
+laser = "module"; // [module, pointer]
 // Show the camera fields of view and the galvo scan cone in the assembly
 show_fov = true;
 // Show dummy cameras, galvo and laser in the assembly
@@ -123,6 +133,26 @@ preload = 0.3;
 sock_wall_t = 3;
 pad_t = 2;
 
+/* [Laser module SYD1230 (2026-12)] */
+// The socket geometry above stays as printed; these only shape the new tube and rings.
+mod_d = 12;
+mod_len = 35;
+// Module front sticks out of the tube by this much, so the lens can still be reached
+mod_protrude = 3;
+// Bore clearance on the diameter; the crush ribs do the gripping
+mod_clear = 0.8;
+// Crush rib interference per side in the bore; raise if the module sits loose
+mod_rib_interf = 0.0;
+tube_d = 16;
+// Tube back end, measured from the module front (back ring at 97 +- 2 must stay on it)
+tube_end = 104;
+// Bore for the leads behind the module; also lets a rod push the module out
+cable_d = 6;
+// Ring clearance on the diameter and crush rib interference per side
+ring_clear = 0.3;
+ring_rib_interf = 0.15;
+ring_wall = 2.2;
+
 /* [Frame] */
 front_rail_h = 10;
 rail_w = 10;
@@ -189,6 +219,13 @@ spine_y0 = [br_y - rail_w / 2, seat_y0];
 head_min_y = min(br_y - rail_w / 2, seat_y0);
 lift = foot_min_h - head_min_y * sin(pitch);
 
+// new laser: the module's beam leaves on its axis, so the tube axis sits on the beam
+Rr_i = (tube_d + ring_clear) / 2;
+Rr_o = Rr_i + ring_wall;
+ring_bot = beam_z - Rr_o;
+tube_len = tube_end - mod_protrude;
+bore_depth = mod_len - mod_protrude;
+
 // ---------- checks ----------
 assert(sock_top - pad_t >= 8, "sockets too short for a working leaf spring: raise galvo_floor");
 assert(cam_lens_z + cam_floor_z - cam_floor_t > front_rail_h + 3, "cam_lens_z too low for the camera pocket");
@@ -196,10 +233,16 @@ assert(clip_pos[0] - blade_t / 2 >= 20 && clip_pos[0] + blade_t / 2 <= 40, "fron
 assert(clip_pos[1] - blade_t / 2 >= 88 && clip_pos[1] + blade_t / 2 <= 107, "back clip outside the clear band 88-107");
 assert(bump_z > blade_bot + adjust + 1 && bump_z < clip_bot + 1 - adjust - 1, "leaf bump not covered by the blade over the full travel");
 
+assert(ring_bot - adjust > sock_top + 2, "ring hits the socket at its lowest setting");
+assert(bump_z < ring_bot + 1 - adjust - 1, "ring slider blade too short to cover the leaf bump");
+assert(tube_end >= clip_pos[1] + blade_t / 2 + 3, "tube ends inside the back ring");
+
 cam_back_y = cam_front_y - cam_shelf * cos(toe_in) - cam_half * sin(toe_in);
 echo(str("head X ", br_x0, " .. ", fr_x, " (", fr_x - br_x0, " mm), Y ", head_min_y, " .. ", fr_y1, " (", fr_y1 - head_min_y, " mm)"));
 echo(str("beam height ", beam_z, ", laser axis Y ", axis_y, " Z ", axis_z, ", clips at X ", clip_x));
 echo(str("gap laser tube surface -> left camera ", cam_back_y - (axis_y + laser_d / 2), " mm, tube underside ", axis_z - laser_d / 2));
+echo(str("laser module: tube ", tube_len, " mm, ring blade length ", ring_bot + 1 - blade_bot, ", ring underside ", ring_bot,
+          ", tube surface -> left camera ", cam_back_y - tube_d / 2, " mm"));
 echo(str("socket top ", sock_top, ", leaf free length ", sock_top - pad_t, ", blade length ", blade_len));
 
 // ---------- helpers ----------
@@ -333,6 +376,50 @@ module slider() {
     }
 }
 
+// ---------- laser module tube and ring sliders ----------
+// Tube in print orientation: standing on its back end, bore up. Origin = axis at the back end.
+// The module is pushed into the bore from the front until it sits on the floor of the bore.
+// The leads run back through the cable bore; pulling on them only pulls the module onto that floor.
+module laser_tube() {
+    rb = (mod_d + mod_clear) / 2;
+    z0 = tube_len - bore_depth;
+    difference() {
+        union() {
+            // 1 mm chamfer at the back end: that end goes through the rings first
+            cylinder(d1 = tube_d - 2, d2 = tube_d, h = 1);
+            translate([0, 0, 1]) cylinder(d = tube_d, h = tube_len - 1);
+        }
+        translate([0, 0, -1]) cylinder(d = cable_d, h = tube_len + 2);
+        translate([0, 0, z0]) cylinder(r = rb, h = bore_depth + 1);
+        // lead-in at the bore mouth
+        translate([0, 0, tube_len - 0.8]) cylinder(r1 = rb, r2 = rb + 0.8, h = 0.8 + eps);
+    }
+    // crush ribs along the bore, tapered at the top so the module finds its way in
+    rr = 0.6;
+    off = rb + rr - (mod_clear / 2 + mod_rib_interf);
+    for (a = [45, 135, 225, 315]) hull() {
+        translate([off * cos(a), off * sin(a), z0 - eps]) cylinder(r = rr, h = bore_depth - 3, $fn = 16);
+        translate([(off + 0.45) * cos(a), (off + 0.45) * sin(a), tube_len - 1]) cylinder(r = 0.15, h = 0.01, $fn = 8);
+    }
+}
+
+// Ring slider in its use position: origin = tube axis (= beam), +x along the laser.
+// Same blade as `slider`, so it fits the printed sockets; the ring is closed.
+module slider_ring() {
+    rr = 0.6;
+    off = Rr_i + rr - (ring_clear / 2 + ring_rib_interf);
+    rotate([90, 0, 90]) translate([0, 0, -blade_t / 2]) linear_extrude(blade_t) {
+        difference() {
+            circle(r = Rr_o);
+            circle(r = Rr_i);
+        }
+        for (a = [90, 210, 330]) translate([off * cos(a), off * sin(a)]) circle(r = rr, $fn = 16);
+        bz0 = blade_bot - beam_z;
+        polygon([[-blade_w / 2, bz0 + 1], [-blade_w / 2 + 1, bz0], [blade_w / 2 - 1, bz0], [blade_w / 2, bz0 + 1],
+                 [blade_w / 2, -Rr_o + 1], [-blade_w / 2, -Rr_o + 1]]);
+    }
+}
+
 module at_clip(i) translate([clip_x[i], axis_y, 0]) children();
 
 // ---------- frame ----------
@@ -437,7 +524,19 @@ module fovs() {
 }
 
 module sliders_in_place() {
-    for (i = [0, 1]) at_clip(i) translate([0, 0, axis_z]) slider();
+    if (laser == "pointer") for (i = [0, 1]) at_clip(i) translate([0, 0, axis_z]) slider();
+    else for (i = [0, 1]) at_clip(i) translate([0, 0, beam_z]) slider_ring();
+}
+
+module tube_in_place() {
+    translate([laser_front_x - tube_end, 0, beam_z]) rotate([0, 90, 0]) laser_tube();
+}
+
+module dummy_module() {
+    color("goldenrod") translate([laser_front_x - mod_len, 0, beam_z]) rotate([0, 90, 0]) cylinder(d = mod_d, h = mod_len);
+    for (s = [-1, 1]) color(s > 0 ? "red" : "black")
+        translate([laser_front_x - tube_end - 40, s * 0.8, beam_z]) rotate([0, 90, 0]) cylinder(d = 1.2, h = tube_end + 40 - mod_len, $fn = 8);
+    color("red") translate([laser_front_x, 0, beam_z]) rotate([0, 90, 0]) cylinder(d = 1, h = -laser_front_x);
 }
 
 module assembly() {
@@ -445,10 +544,11 @@ module assembly() {
     head_to_world() {
         color("orange") head();
         color("gold") sliders_in_place();
+        if (laser == "module") color("tomato") tube_in_place();
         if (show_hardware) {
             for (s = [-1, 1]) at_cam(s) dummy_camera();
             dummy_galvo();
-            dummy_laser();
+            if (laser == "pointer") dummy_laser(); else dummy_module();
         }
         if (show_fov) fovs();
     }
@@ -457,6 +557,19 @@ module assembly() {
 // ---------- print orientations and test pieces ----------
 module slider_print() {
     translate([0, 0, blade_t / 2]) rotate([0, -90, 0]) slider();
+}
+
+module slider_ring_print() {
+    translate([0, 0, blade_t / 2]) rotate([0, -90, 0]) slider_ring();
+}
+
+// front 14 mm of the tube (module fit) and one ring (fit on the tube)
+module test_laser() {
+    translate([0, 0, -(tube_len - 14)]) intersection() {
+        laser_tube();
+        translate([-50, -50, tube_len - 14]) cube([100, 100, 20]);
+    }
+    translate([0, 30, 0]) slider_ring_print();
 }
 
 module foot_print(i) {
@@ -480,6 +593,9 @@ module test_socket() {
 if (part == "assembly") assembly();
 else if (part == "head") head();
 else if (part == "slider") slider_print();
+else if (part == "laser_tube") laser_tube();
+else if (part == "slider_ring") slider_ring_print();
+else if (part == "test_laser") test_laser();
 else if (part == "foot_left") foot_print(0);
 else if (part == "foot_right") foot_print(1);
 else if (part == "test_camera") test_camera();

@@ -102,6 +102,7 @@ This stops leftovers, builds `fastcam` on the Pi 4B (`slowcam.sh` builds `slowca
 - `--confirm-ms`
 - `--q`, `--a-px`, `--b-px`: filter tuning.
 - `-- -A`: fastcam rewrites the band every frame.
+- `--no-jump-guard`, `--jump-guard`: the galvo flip-flop guard, see below.
 
 Logs:
 - `~/runs/follow3d_dual_*.csv`: one row per frame of either camera.
@@ -113,6 +114,20 @@ Offline:
 python3 tools/track/sim_dual.py --seed 1
 slowcam -P recordings/ball_20261202/A/1280_221627.raw -f 6 -e 1000 -N 10 -I    # build: gcc -O3 -Wall -pthread -o slowcam slowcam.c -lm
 ```
+
+## Galvo flip-flop guard (follow3d_crop.py, follow3d_dual.py)
+Seen on the rig: when a person steps into the frame, the aim can jump back and forth between two far-apart blobs from frame to frame. At 400 fps that drives the galvo with a large square wave of up to 200 Hz. That is the one load that can overheat the galvo: sustained large, fast moves heat the coil, and cheap driver boards usually have no power limit. A single big jump is harmless, so the trackers no longer ramp normal moves.
+
+`tools/track/jump_guard.py` watches the requested aim, before any limit:
+- A **big step** is a change of at least 1 V (largest axis) from one request to the next.
+- A **reversal** is a big step pointing back against the previous big step, within 150 ms of it.
+- **3 reversals within 150 ms** engage the guard. The aim has then gone there and back several times.
+- While engaged, the galvo moves towards the request at **at most 100 V/s**, in a straight line. Flip-flopping between A and B becomes a small dither near one of them (0.25 V per frame at 400 fps), and a real move still crosses the whole 9 V range in 90 ms.
+- It lets go **300 ms after the last reversal**.
+
+It doesn't act on the first jump (no target → target), on a new object, or on a bounce: each is one big step, or at most one reversal. A real object moves the aim by about 0.1 V per frame (10 m/s at 2 m, 400 fps), far below 1 V. Simulated (2026-12-09): acquisition jump plus tracking, a 4 V sine at 3 Hz with noise, and 3 V jumps every 0.4 s were never touched. A flip-flop every frame was caught after 4 frames, and one every 3 frames after 12 frames. Target switches 6 V apart every 50 ms (a 10 Hz square wave) also engage it.
+
+When it engages, the tracker prints `jump guard: ...`, and the end summary says how often and how long it was engaged. `--no-jump-guard` turns it off. `--jump-guard BIG,N,WIN,REL,SLEW` changes the numbers (default `1.0,3,150,300,100`: V, reversals, ms, ms, V/s).
 
 ## Open points, to check on the hardware
 1. **Pi 3B timing for slowcam.** Copying the frame and the whole-frame search in acquisition: how many acquisition frames per second it manages, and how many frames it drops.
