@@ -33,7 +33,7 @@ sed -i 's/^#\s*dtparam=i2c_arm=on/dtparam=i2c_arm=on/' "$CFG"
 grep -q '^dtparam=i2c_arm=on' "$CFG" || echo 'dtparam=i2c_arm=on' >> "$CFG"
 # the file ends in [all]; everything appended below applies to every model
 for L in dtparam=i2c_arm_baudrate=400000 dtparam=i2c_vc_baudrate=400000 \
-         dtoverlay=ov9281 enable_uart=1 dtoverlay=disable-bt; do
+         dtoverlay=ov9281 enable_uart=1 dtoverlay=disable-bt core_freq_min=500; do
     grep -qx "$L" "$CFG" || echo "$L" >> "$CFG"
 done
 echo "config:  $CFG (backup $CFG.bak-$DAY)"
@@ -41,6 +41,14 @@ echo "config:  $CFG (backup $CFG.bak-$DAY)"
 # 3. no login console on the UART
 [ -e "$CMD.bak-$DAY" ] || cp "$CMD" "$CMD.bak-$DAY"
 sed -i 's/console=serial0,[0-9]* *//' "$CMD"
+# full clocks always: ondemand drops the core clock to 250 MHz after a few seconds of
+# I2C-bound work, which halves the I2C bus (DAC) speed (core_freq_min above pins the core)
+grep -q 'cpufreq.default_governor=' "$CMD" || sed -i '1 s/$/ cpufreq.default_governor=performance/' "$CMD"
+# Raspberry Pi OS sets ondemand again from a udev rule at boot; a rule of the same
+# name in /etc overrides it (the cmdline setting alone is not enough)
+printf '%s\n' '# LLTS: overrides /usr/lib/udev/rules.d/60-ondemand-governor.rules' \
+    'KERNEL=="cpu*", SUBSYSTEM=="cpu", ATTR{cpufreq/scaling_governor}="performance"' \
+    > /etc/udev/rules.d/60-ondemand-governor.rules
 systemctl disable --now serial-getty@ttyAMA0.service 2>/dev/null || true
 systemctl disable --now serial-getty@ttyS0.service 2>/dev/null || true
 systemctl disable --now hciuart.service 2>/dev/null || true

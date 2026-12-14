@@ -21,6 +21,10 @@ PLATES = [
         ("foot_right", "foot_right.stl", [(70, 70)]),
         ("slider", "slider.stl", [(115, 70), (160, 70)]),
     ]),
+    ("laser_module_plate.3mf", [
+        ("laser_tube", "laser_tube.stl", [(100, 128)]),
+        ("slider_ring", "slider_ring.stl", [(140, 110), (140, 150)]),
+    ]),
     ("test_plate.3mf", [
         ("test_galvo", "test_galvo.stl", [(128, 128)]),
     ]),

@@ -20,12 +20,21 @@ sent, and the range register is held at the chosen range. --low/--high outside t
 are refused. Soft start: the swing grows from 0 over --ramp-in seconds. No two consecutive
 values differ by more than --max-jump volts (also when a write was late, and when
 stopping). Ctrl-C / SIGTERM / --duration ramp the output down to 0 V.
+--max-jump also limits how fast the sine can be: a full swing needs steps of about
+pi * freq * (high - low) / updates_per_s, e.g. 3.5 V for 500 Hz 0..10 V at 4400 updates/s.
+If the steps are cut, the output is a smaller, more triangular wave around the middle
+(500 Hz 0..10 V with --max-jump 1 gives about 2.3..7.7 V); the status line then says
+SLEW-LIMITED with the --max-jump that would be needed, and a warning repeats it at the end.
+--just-dac: only for a DAC output with no galvo attached (scope, test load). Drops the
+galvo precautions: no --max-jump limit, no soft start, no soft stop (straight to 0 V).
+Every update goes straight to the ideal sine value, as fast as the I2C bus allows. The
+0-10 V cap of the DAC range stays.
 GPIO 27 (pin 13, GND pin 14) is high during the first half of every period: trigger the
 scope on it.
 
 usage: python3 dac_sine.py [--freq 50] [--low 0] [--high 10] [--range 10|5]
                            [--channel 0|1|both] [--combined] [--ramp-in 1] [--max-jump 1]
-                           [--duration 0] [--marker 27] [--dry-run]
+                           [--duration 0] [--marker 27] [--just-dac] [--dry-run]
 """
 import argparse
 import math
@@ -77,9 +86,14 @@ def main():
                    help="largest change between two updates in V (default 1)")
     p.add_argument("--duration", type=float, default=0.0, help="s, 0 = until Ctrl-C")
     p.add_argument("--marker", type=int, default=27, help="scope marker GPIO, -1 = off")
+    p.add_argument("--just-dac", action="store_true",
+                   help="no galvo attached: no --max-jump, no soft start/stop, best possible sine")
     p.add_argument("--dry-run", action="store_true",
                    help="no I2C/GPIO; simulate 3 s at 6000 updates/s and check the values")
     a = p.parse_args()
+    if a.just_dac:                                # no galvo: the slew/soft-start guards go
+        a.max_jump = math.inf
+        a.ramp_in = 0.0
 
     cap = RANGES[a.range][1]
     high = cap if a.high is None else a.high
@@ -114,12 +128,19 @@ def main():
           f"sine {a.freq:g} Hz, {a.low:g}..{high:g} V on channel {a.channel}, DAC range 0-{rv} V "
           f"(cap {cap:g} V, code <= {RANGES[rv][3]}), soft start {a.ramp_in:g} s. "
           f"Ctrl-C ramps down to 0 V.", flush=True)
+    if a.just_dac:
+        print("--just-dac: no --max-jump, no soft start/stop. Do NOT run this with the galvo "
+              "connected.", flush=True)
 
     def step_toward(cur, goal):
         d = goal - cur
         return goal if abs(d) <= a.max_jump else cur + math.copysign(a.max_jump, d)
 
     v = 0.0                                       # our scripts always leave the DAC at 0 V
+    last_goal = 0.0
+    limited = 0                                   # updates where --max-jump cut the step
+    need_max = 0.0                                # largest cut step the sine wanted (V)
+    win_need, win_limited = 0.0, 0                # same, for the status line window
     sent = 0
     dt_sim = 1 / 6000
     t0 = time.perf_counter()
@@ -132,7 +153,15 @@ def main():
             t = sent * dt_sim if a.dry_run else time.perf_counter() - t0
             phase = (t * a.freq) % 1.0
             grow = 1.0 if a.ramp_in == 0 else min(t / a.ramp_in, 1.0)
-            v = step_toward(v, a.low + span * grow * (1 - math.cos(2 * math.pi * phase)) / 2)
+            goal = a.low + span * grow * (1 - math.cos(2 * math.pi * phase)) / 2
+            need = abs(goal - last_goal)          # step the sine itself takes this update
+            last_goal = goal
+            win_need = max(win_need, need)
+            v = step_toward(v, goal)
+            if v != goal:                         # --max-jump cut this step: sine shrinks
+                limited += 1
+                win_limited += 1
+                need_max = max(need_max, need)
             marker.set(phase < 0.5)
             dac.write_encoded(encode(v))
             sent += 1
@@ -148,10 +177,13 @@ def main():
                 stopping = True
             if show and now - win_t >= 0.5:
                 ups = (sent - win_n) / (now - win_t)
+                flag = (f"SLEW-LIMITED, sine too small: needs --max-jump {win_need:.1f}"
+                        if win_limited else " " * 49)
                 sys.stdout.write(f"\r{ups:6.0f} updates/s  {ups / a.freq:5.0f} points per period  "
-                                 f"{t:7.1f} s  retries {dac.retries}  ")
+                                 f"{t:7.1f} s  retries {dac.retries}  {flag}")
                 sys.stdout.flush()
                 win_n, win_t = sent, now
+                win_need, win_limited = 0.0, 0
 
         if show:
             print()
@@ -173,6 +205,12 @@ def main():
               ("" if a.dry_run else f" in {el:.1f} s ({sent / max(el, 1e-9):.0f}/s, "
                f"{sent / max(el, 1e-9) / a.freq:.0f} points per period), "
                f"{dac.retries} retried I2C writes"))
+        if limited:
+            print(f"WARNING: --max-jump {a.max_jump:g} V cut {limited} of {sent} updates, so the "
+                  f"sine was smaller than {a.low:g}..{high:g} V (and closer to a triangle). "
+                  f"It needed steps up to {need_max:.2f} V: rerun with "
+                  f"--max-jump {math.ceil(need_max * 10) / 10:g}, a lower --freq or a smaller "
+                  f"swing.", file=sys.stderr)
         if a.dry_run:
             assert dac.max_code <= RANGES[rv][3]
             print(f"dry run OK: highest code {dac.max_code} = "

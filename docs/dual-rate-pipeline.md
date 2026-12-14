@@ -125,7 +125,7 @@ Since 2026-12-10 the laser is switched by GPIO 26 on the Pi 4B (header pin 37, h
 5. Then with the galvo: `./tools/track/start_dual.sh` runs the zero (acam's spot in SLOW frames at 9.75 ms and gain 64, fastcam's in its sweeping band) and the delay test (on fastcam, timestamps mapped to the Pi 4B). If the zero fails, `--no-zero` uses the last good zero.
 
 **Options worth knowing** (`follow3d_dual.py`, passed through `start_dual.sh`):
-- `--no-aim`, `--calib`, `--laser-gpio` (26; −1 = don't switch), `--aim-us` (2500), `--lost-runs` (5 camera B frames), `--a-lost-ms` (60), `--remote-offset-us` (−160), `--confirm-ms`, `--q`, `--a-px`, `--b-px`.
+- `--no-aim`, `--calib`, `--laser-gpio` (26; −1 = don't switch), `--aim-us` (2500), `--lost-runs` (5 camera B frames), `--a-lost-ms` (60), `--remote-offset-us` (−160), `--confirm-ms`, `--q`, `--a-px`, `--b-px`, `--no-jump-guard` / `--jump-guard` (the galvo flip-flop guard, below).
 - acam options after `--`: `-W` misses to SLOW (2), `-x` SLOW misses to drop (5), `-g` / `-j` gains (248 / 64), `-M` FAST frame-rate cap, `-Y` tallest band (240).
 - fastcam options: append to `fastcam.sh`'s command line on the Pi 3B (`-A`: rewrite the band every frame).
 
@@ -170,6 +170,20 @@ Then, in order, what stopped tracking and what changed:
 - **Stereo depth:** recalibrated with the measured distance (2.8 m): the ball is at 2.62 m with rays meeting within 0.3 mm (with the CAD yaw: 4.4 m).
 
 Run with aiming (45 s, ball still): zero accepted (2.5 mrad median after), delay test D = 0.73 ms, one candidate, confirmed at 2.61 m, no loss, 9488 galvo moves, laser on 43.7 s in all, off and the galvo parked afterwards. During it, fastcam's laser-spot finder reported a spot 32 px left of the ball, in the ball's row; a still check at the same galvo codes (room lights on by then) shows the dot on the ball in both cameras, so that was probably light reflected from the glossy ball onto the dark wall.
+
+## Galvo flip-flop guard (follow3d_crop.py, follow3d_dual.py)
+Seen on the rig: when a person steps into the frame, the aim can jump back and forth between two far-apart blobs from frame to frame. At 400 fps that drives the galvo with a large square wave of up to 200 Hz. That is the one load that can overheat the galvo: sustained large, fast moves heat the coil, and cheap driver boards usually have no power limit. A single big jump is harmless, so the trackers no longer ramp normal moves.
+
+`tools/track/jump_guard.py` watches the requested aim, before any limit:
+- A **big step** is a change of at least 1 V (largest axis) from one request to the next.
+- A **reversal** is a big step pointing back against the previous big step, within 150 ms of it.
+- **3 reversals within 150 ms** engage the guard. The aim has then gone there and back several times.
+- While engaged, the galvo moves towards the request at **at most 100 V/s**, in a straight line. Flip-flopping between A and B becomes a small dither near one of them (0.25 V per frame at 400 fps), and a real move still crosses the whole 9 V range in 90 ms.
+- It lets go **300 ms after the last reversal**.
+
+It doesn't act on the first jump (no target → target), on a new object, or on a bounce: each is one big step, or at most one reversal. A real object moves the aim by about 0.1 V per frame (10 m/s at 2 m, 400 fps), far below 1 V. Simulated (2026-12-09): acquisition jump plus tracking, a 4 V sine at 3 Hz with noise, and 3 V jumps every 0.4 s were never touched. A flip-flop every frame was caught after 4 frames, and one every 3 frames after 12 frames. Target switches 6 V apart every 50 ms (a 10 Hz square wave) also engage it.
+
+When it engages, the tracker prints `jump guard: ...`, and the end summary says how often and how long it was engaged. `--no-jump-guard` turns it off. `--jump-guard BIG,N,WIN,REL,SLEW` changes the numbers (default `1.0,3,150,300,100`: V, reversals, ms, ms, V/s).
 
 ## Open points, to check on the hardware
 1. **Pi 4B CPU:** with camera A capped at 400 fps the fusion takes ~72 % of a core (acam 25 %). Moving objects (more replays, galvo moves) not measured yet; watch the lines' `lag_us` in the CSV. Raising `--a-max-fps` needs a faster fusion.

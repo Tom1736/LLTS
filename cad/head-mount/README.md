@@ -81,6 +81,34 @@ Use the lowest laser power and laser safety glasses. Centre the galvo (0 V on bo
 3. **Leave it:** once the spot sits on the mirror centre, friction holds it. For a permanent fix, add a drop of glue between blade and socket.
 4. **Rotation:** don't turn the tube in the clips. The hole sits 4.25 mm off the tube axis, so turning it moves the beam.
 
+## Laser module SYD1230 (2026-12)
+The battery pointer is replaced by a wired dot module: SYD1230, metal body Ø 12 × 35 mm, 3–5 V, 12 cm leads. It no longer has to come out for charging, so it is mounted for good. **The printed head stays as it is.** The new parts go into the same two sockets as the old clips.
+
+![laser module in the head](preview_laser_module.png)
+
+| Part | Count | What it does |
+|---|---|---|
+| `laser_tube` | 1 | Ø 16 × 101 mm sleeve. The module presses into the front bore (4 crush ribs) and sits on the bore's floor. The leads run back through a Ø 6 mm bore. |
+| `slider_ring` | 2 | The same blade as `slider`, but with a **closed** ring around the tube (3 crush ribs) instead of a snap clip. Nothing can pop out. |
+| `test_laser` | – | Front 14 mm of the tube plus one ring, to check both fits first (~15 min). |
+
+- **The beam now leaves on the tube axis,** which sits exactly at beam height (31.5 mm). The old pointer had its hole 4 mm off-centre. That's why the old sliders don't fit the new tube, and the rings are 4.25 mm higher.
+- **The module sticks out 3 mm** at the front, so you can still turn the lens. **Set the focus before mounting** (at 2–3 m), then put a drop of glue on the lens thread.
+- **Pulling on the leads** only pulls the module onto the bore floor, so the tube is its own strain relief. To get the module out again, push it out from behind with a rod through the cable bore.
+
+**Printing** (`laser_module_plate.3mf`, or the STLs in `stl/`):
+- **Tube:** standing on its back end, bore up. It is 101 mm tall and thin, so use a brim. 0.2 mm layers, 3 walls. No supports.
+- **Rings:** flat like the old sliders, PETG if you have it. 100 % infill.
+- **Tune with `test_laser`:**
+  - **Module in the bore:** it should press in by hand and not turn. Too tight: lower `mod_rib_interf`; too loose: raise it.
+  - **Ring on the tube:** it should slide with a firm push. Tune `ring_rib_interf`.
+
+**Assembly:**
+1. Thread the leads through the tube from the front and push the module in until it sits on the floor.
+2. Slide the tube **back end first** through the front ring, then the back ring. The back end is chamfered for this.
+3. Push both blades into their sockets, with the module front toward the galvo.
+4. Align as below, then glue: a drop between each blade and its socket, and one between each ring and the tube.
+
 ## Slicing in Bambu Studio
 1. **Test plate first.**
    - **Open:** in Bambu Studio, File > Open Project, then `test_plate.3mf`. If it asks whether to load geometry only, confirm; the file comes from OpenSCAD, not Bambu Studio.
