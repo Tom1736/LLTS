@@ -1,5 +1,5 @@
 // det3.h: detector v3 (aimcam_crop.c / detect_ref.py version 3) for the dual-rate pipeline
-// (slowcam.c, fastcam.c). Header-only. Same detection rules as aimcam_crop, with three changes:
+// (acam.c, fastcam.c). Header-only. Same detection rules as aimcam_crop, with three changes:
 //
 // 1. Any resolution: S = 1 at 640x400, 2 at 1280x800. Radii scale with S, pixel counts with S^2,
 //    so a blob means the same physical size in both modes.
@@ -205,6 +205,84 @@ static inline int det3_learn_finish(det3_t *d) {
         d->bg16[i] = v > 4080 ? 4080 : v;
     }
     return det3_refresh_all(d);
+}
+
+// ---------------------------------------------------------------- objects there during the learn
+// A still object in view while the background is learned becomes part of it and is never found
+// (and one that stays still fades into the running background). det3_fill_static takes small, round,
+// dark blobs out of the learned background: the grey closing of the background (square, half size
+// 12 S px) is the wall without them; a component dark against it by the detector's own rule is
+// filled (with a 2 S px margin) from the closing if it has nmin..D3_NMAX px (x S^2), a bounding box
+// aspect <= 1.6, fills >= 55 % of it, and the wall around it is >= 3 D3_SIG_MIN above black (the
+// sofa, corners and other dim areas are left alone). Thin things (strings, cables, edges) and
+// elongated ones stay in the background. Returns the number of blobs filled; their centres go to
+// cu/cv (up to nmax). Call after det3_learn_finish.
+// running max (mx) or min over a window of 2R+1 along one line of n values (van Herk / Gil-Werman:
+// 3 comparisons per value whatever R); the window is clipped at the ends. buf: 3 (n + 4R + 2) bytes.
+static inline void d3_line_ext(const uint8_t *in, int step, uint8_t *out, int ostep, int n, int R, int mx, uint8_t *buf) {
+    const int w = 2 * R + 1, m = (n + 2 * R + w - 1) / w * w;
+    uint8_t *p = buf, *g = buf + m, *h = buf + 2 * m, pad = mx ? 0 : 255;
+    for (int i = 0; i < m; i++) p[i] = i >= R && i < R + n ? in[(size_t)(i - R) * step] : pad;
+    for (int b0 = 0; b0 < m; b0 += w) {
+        g[b0] = p[b0];
+        for (int i = b0 + 1; i < b0 + w; i++) g[i] = mx ? (p[i] > g[i - 1] ? p[i] : g[i - 1]) : (p[i] < g[i - 1] ? p[i] : g[i - 1]);
+        h[b0 + w - 1] = p[b0 + w - 1];
+        for (int i = b0 + w - 2; i >= b0; i--) h[i] = mx ? (p[i] > h[i + 1] ? p[i] : h[i + 1]) : (p[i] < h[i + 1] ? p[i] : h[i + 1]);
+    }
+    for (int i = 0; i < n; i++) {                    // window p[i .. i + 2R]
+        uint8_t x = h[i], y = g[i + w - 1];
+        out[(size_t)i * ostep] = mx ? (x > y ? x : y) : (x < y ? x : y);
+    }
+}
+static inline void d3_ext(const uint8_t *src, uint8_t *dst, uint8_t *tmp, int W, int H, int R, int mx) {
+    int L = W > H ? W : H;
+    uint8_t *buf = d3_alloc((size_t)3 * (L + 4 * R + 2));
+    for (int y = 0; y < H; y++) d3_line_ext(src + (size_t)y * W, 1, tmp + (size_t)y * W, 1, W, R, mx, buf);
+    for (int x = 0; x < W; x++) d3_line_ext(tmp + x, W, dst + x, W, H, R, mx, buf);
+    free(buf);
+}
+static inline int det3_fill_static(det3_t *d, double *cu, double *cv, int nmax) {
+    const int W = d->W, H = d->H, S = d->S, R = 12 * S, M = 2 * S;
+    const size_t n = (size_t)W * H;
+    uint8_t *a = d3_alloc(n), *c = d3_alloc(n), *m = d3_alloc(n);
+    d3_ext(d->bg, a, m, W, H, R, 1);                 // dilate
+    d3_ext(a, c, m, W, H, R, 0);                     // then erode: the closing
+    for (size_t i = 0; i < n; i++) {
+        int sig = c[i] - d->black;
+        m[i] = sig >= 3 * D3_SIG_MIN && d->bg[i] < d->black + sig * d->ratio / 100;
+    }
+    int32_t *L = d->stack;                           // free between detections
+    int filled = 0;
+    for (size_t i0 = 0; i0 < n; i0++) {
+        if (m[i0] != 1) continue;
+        int len = 0, head = 0, x0 = W, x1 = -1, y0 = H, y1 = -1;
+        double sx = 0, sy = 0;
+        m[i0] = 2;
+        L[len++] = (int32_t)i0;
+        while (head < len) {
+            int i = L[head++], x = i % W, y = i / W;
+            if (x < x0) x0 = x;
+            if (x > x1) x1 = x;
+            if (y < y0) y0 = y;
+            if (y > y1) y1 = y;
+            sx += x; sy += y;
+            const int nb[4] = {x > 0 ? i - 1 : -1, x < W - 1 ? i + 1 : -1, y > 0 ? i - W : -1, y < H - 1 ? i + W : -1};
+            for (int k = 0; k < 4; k++)
+                if (nb[k] >= 0 && m[nb[k]] == 1) { m[nb[k]] = 2; L[len++] = nb[k]; }
+        }
+        int w = x1 - x0 + 1, h = y1 - y0 + 1, lo = w < h ? w : h, hi = w < h ? h : w;
+        if (len < d->nmin * S * S || len > D3_NMAX * S * S || hi > 1.6 * lo || len < 0.55 * w * h) continue;
+        for (int y = y0 - M < 0 ? 0 : y0 - M; y <= (y1 + M >= H ? H - 1 : y1 + M); y++)
+            for (int x = x0 - M < 0 ? 0 : x0 - M; x <= (x1 + M >= W ? W - 1 : x1 + M); x++) {
+                size_t i = (size_t)y * W + x;
+                if (d->bg[i] < c[i]) d->bg16[i] = (uint16_t)(c[i] << 4);
+            }
+        if (filled < nmax) { cu[filled] = sx / len; cv[filled] = sy / len; }
+        filled++;
+    }
+    free(a); free(c); free(m);
+    if (filled) det3_refresh_all(d);
+    return filled;
 }
 
 // ---------------------------------------------------------------- running background

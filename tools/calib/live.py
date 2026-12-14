@@ -4,7 +4,14 @@
 Runs rpicam-vid as an MJPEG source and serves the newest frame at /frame.jpg.
 The page computes a sharpness value (mean squared Laplacian in the centre ROI)
 in the browser, so the Pi only has to encode JPEGs.
-Usage: python3 live.py [width height fps [jpeg-quality]]   (default 1280 800 30 70)
+Usage: python3 live.py [width height fps [jpeg-quality [exposure]]]   (default 1280 800 30 70 auto)
+  exposure: auto (auto exposure), frame (the whole frame period, 1/fps) or microseconds.
+  A fixed exposure only fixes the shutter time; the analogue gain stays automatic.
+  fps: a number, or max = as fast as the exposure allows. With a fixed exposure in microseconds
+  that is 1e6 / (exposure + 300 us), since the OV9281 needs ~240 us of each frame beyond the
+  exposure (measured 2026-12-08: 10 ms gives 97 fps). With auto exposure it is the 1280x800 mode's
+  limit, 114 fps. Never ask for more than that: --framerate 1000 shortens the exposure to fit and
+  the camera frontend times out.
 
 /frame.jpg?n=<last frame number seen> answers at once if a newer frame exists, else waits for
 the next one; the frame number comes back in the X-Frame header. Without n it always waits for
@@ -20,6 +27,13 @@ from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
 W, H, FPS = (sys.argv[1:4] if len(sys.argv) >= 4 else ("1280", "800", "30"))
 QUALITY = sys.argv[4] if len(sys.argv) >= 5 else "70"
+EXPOSURE = sys.argv[5] if len(sys.argv) >= 6 else "auto"
+if FPS == "max":
+    if EXPOSURE == "frame":
+        sys.exit("fps max needs exposure auto or a number of microseconds, not frame")
+    FPS = "114" if EXPOSURE == "auto" else f"{min(114.0, 1e6 / (float(EXPOSURE) + 300)):.2f}"
+# libcamera clamps the shutter to what fits in one frame, so "frame" means the longest exposure
+SHUTTER_US = {"auto": None, "frame": str(round(1e6 / float(FPS)))}.get(EXPOSURE, EXPOSURE)
 latest = {"jpg": b"", "n": 0, "t": 0.0}
 cond = threading.Condition()
 # set by the calibration capture script on the PC (POST /status), shown on the page
@@ -29,6 +43,8 @@ status = {"json": b"{}"}
 def capture():
     cmd = ["rpicam-vid", "-n", "-t", "0", "--codec", "mjpeg", "--quality", QUALITY,
            "--width", W, "--height", H, "--framerate", FPS, "-o", "-"]
+    if SHUTTER_US:
+        cmd[-2:-2] = ["--shutter", SHUTTER_US]
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
     buf = b""
     while True:

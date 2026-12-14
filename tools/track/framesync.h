@@ -134,4 +134,17 @@ static inline double fs_since_edge_ns(const fsync_t *s, int64_t ts_abs) {
     return (double)(ts_abs - s->t0) - (s->e_hat + k * s->tp_hat);
 }
 
+// For a camera that only reads the pulse and doesn't lock its frames to it (acam.c, whose frame
+// period changes with its mode): ns from the latest edge at or before the frame's timestamp, and that
+// edge's realtime in us (*edge_rt_us); -1 (and *edge_rt_us = -1) without a reference. Only fs_edge is
+// used on such an fsync_t (fs_init with any fps that is a multiple of pulse_hz).
+static inline double fs_since_last_edge_ns(const fsync_t *s, int64_t ts_abs, long long *edge_rt_us) {
+    *edge_rt_us = -1;
+    if (!(s->nedge >= 4 && ts_abs - s->last_edge < 3 * s->tp_hat)) return -1;
+    double d = (double)(ts_abs - s->t0) - s->e_hat;
+    double k = floor(d / s->tp_hat), edge = s->e_hat + k * s->tp_hat;
+    *edge_rt_us = llround((edge + s->t0 + s->real_minus_mono) / 1e3);
+    return d - k * s->tp_hat;
+}
+
 #endif

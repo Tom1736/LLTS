@@ -1,39 +1,42 @@
 """Fusion core of the dual-rate pipeline (plan.md): no hardware, so it runs in tests (sim_dual.py)
 and on the Pi 4B inside follow3d_dual.py.
 
-Cameras:
-  A  slowcam.c on the Pi 3B: 1280x800 (calibration pixels), 10 ms exposure, 50 fps, whole frames.
-  B  fastcam.c on the Pi 4B: bands of the 640x400 mode at 400 fps (u_full = 2 u + 0.5).
+Cameras (roles; since 2026-12-08 camera A runs on the Pi 4B, camera B on the Pi 3B):
+  A  acam.c on the Pi 4B (this Pi; the stereo calibration's camera B, Fusion(acam_cal="B")):
+     1280x800 pixels. FAST: a band at 1 ms exposure, ~805 fps, following its own prediction;
+     SLOW (after 2 FAST misses, and for acquisition): whole frames at 100 fps, 9.75 ms exposure.
+     Each frame line says its rows (y0 h), exposure and mode (cmode).
+  B  fastcam.c on the Pi 3B (the calibration's camera A): bands of the 640x400 mode at 400 fps
+     (u_full = 2 u + 0.5), phase locked to the pulse; lines over the UART.
 Both send aimcam_crop-style frame lines (parse_dual).
 
-Time: everything is on the Pi 4B's CLOCK_MONOTONIC in us, in camera B's convention (a frame's
-  V4L2 timestamp), which is also the time base of the galvo delay test. Camera A's frames are put on
-  this clock through the shared 10 Hz reference pulse: both cameras print since_us = frame
-  timestamp - its reference edge, and B's frames give that edge's time on this clock (ClockMap):
-      t_A = edge_B + since_A + a_offset_us - (expo_A - expo_B) / 2
-  a_offset_us (-160 by default) is the optical offset between the two Pis that sync_check.py
-  measured (camera B's exposure 160 us after camera A's at the same label). The exposure term
-  assumes the OV9281 ends its global-shutter exposure at a fixed point before the frame
-  timestamp, so a frame's middle of exposure is expo / 2 before it; to be checked optically
-  (sync_check.py with different exposures), adjust a_offset_us if needed.
+Time: everything is on the Pi 4B's CLOCK_MONOTONIC in us, in the convention of a 1 ms exposure's
+  V4L2 timestamp (EXPO_REF; the time base of the galvo delay test). A frame of exposure e is at
+  timestamp - (e - 1 ms) / 2, so all frames compare by their middle of exposure; this assumes the
+  OV9281 ends its global-shutter exposure at a fixed point before the timestamp (to be checked
+  optically, sync_check.py with different exposures). The remote camera's (Pi 3B) frames are put
+  on this clock through the shared 10 Hz reference pulse: both cameras print since_us = frame
+  timestamp - its reference edge, and the local camera's frames give each edge's time here
+  (ClockMap):  t_remote = edge_local + since_remote + remote_offset_us. remote_offset_us (-160 by
+  default) is the optical offset between the two Pis that sync_check.py measured (the Pi 4B's
+  exposure 160 us after the Pi 3B's at the same label).
 
-Filter (EKF): position, speed and acceleration in 3D (camera A's frame, mm), white-jerk process
+Filter (EKF): position, speed and acceleration in 3D (the calibration's camera A frame, mm), white-jerk process
   noise q (as follow3d_crop's CA3, now coupled). Each camera's blob is its own measurement, the
-  view ray in normalised undistorted coordinates, at that frame's own time. So the 400 fps camera
-  updates the filter every 2.5 ms (sideways precise, depth only through the motion model), and each
-  50 fps frame fixes the depth. A measurement older than the filter's time (camera A's lines come
-  ~8 ms after their exposure) is handled by going back to the saved state before it and applying
-  the later measurements again (EKF.add).
+  view ray in normalised undistorted coordinates, at that frame's own time. Camera B updates the
+  filter every 2.5 ms, camera A every ~1.25 ms in FAST (every 10 ms in SLOW); only the two together
+  fix the depth. A measurement older than the filter's time (camera B's lines come ~2-3 ms after
+  their frame over the UART; camera A's SLOW frames take long to search) is handled by going back to the saved state before it and
+  applying the later measurements again (EKF.add).
 
 Modes:
-  TRACK    both cameras search small windows around the prediction. Camera A gets "pred u v hu hv"
-           for its next frame (the filter projected into A: a second-order Taylor step of the
-           state), camera B follows with its own filter and gets hints when it follows the wrong
-           blob. Every frame is one search run of its camera; lost_runs runs in a row of either
-           camera without an accepted blob: ACQUIRE. Counted per camera, so camera A failing alone
-           (5 frames, 100 ms without a depth fix, e.g. after a wrong start) also counts, while
-           camera B (5 frames = 12.5 ms) drops the object fastest.
-  ACQUIRE  camera B idles ("idle"), camera A searches whole frames ("acq"). A blob there is a
+  TRACK    both cameras search small windows around their own predictions. Camera A gets
+           "pred u v hu hv" (the filter projected into A at its next frame: a second-order Taylor
+           step of the state) when it missed (its SLOW search starts there) or follows something
+           else than the blob the filter took; camera B gets hints when it follows the wrong blob.
+           lost_runs camera B frames in a row without an accepted blob, or a_lost_us without an
+           accepted camera A measurement (e.g. after a wrong start: no depth fix), end it: ACQUIRE.
+  ACQUIRE  camera B idles ("idle"), camera A searches whole SLOW frames ("acq"). A blob there is a
            candidate: camera B gets its view ray as a line ("line ..."), puts its band on it and
            follows the blob nearest to it (CONFIRM).
   CONFIRM  a camera B blob whose ray meets the candidate's (gap, depth), at the same 3D point in
@@ -55,12 +58,13 @@ EXTRA = ("y0", "h", "gain", "trk", "tu", "tv", "tr", "unc", "miss", "since", "wx
          "grow", "cmode", "drops", "expo")
 EXTRA_T = (int, int, float, int, float, float, float, int, int, float, int, int, int, int, int, int, int, float)
 EXTRA_D = (0, 0, 1.0, 0, -1.0, -1.0, 0.0, 0, 0, -1.0, 0, 0, 0, 0, 0, 0, 0, 0.0)
-MATCH_EDGE_US = 50_000       # A's and B's edges are the same edge if their realtimes are this close
+MATCH_EDGE_US = 50_000       # the two Pis' edges are the same edge if their realtimes are this close
+EXPO_REF = 1000.0            # frame times are in the convention of a 1 ms exposure's timestamp
 TRACK, ACQUIRE, CONFIRM = "track", "acquire", "confirm"
 
 
 def parse_dual(line):
-    """A slowcam / fastcam frame line: parse_line's dict plus EXTRA, or None."""
+    """An acam / fastcam frame line: parse_line's dict plus EXTRA, or None."""
     fr = parse_line(line)
     if fr is None:
         return None
@@ -93,21 +97,23 @@ def undistort_full(u, v, K, dist, iters=10):
 
 
 class ClockMap:
-    """Camera A's frame times on this Pi's clock, through the reference edges both cameras see."""
+    """The remote camera's (Pi 3B) frame times on this Pi's clock, through the reference edges both
+    cameras see: the local camera's frames give each edge's time here (add_local), a remote frame
+    is its edge's time here + its since_us + remote_offset_us (remote_time)."""
 
-    def __init__(self, a_offset_us=-160.0):
-        self.edges = {}              # B's edge realtime (us) -> the edge on this clock (us)
-        self.a_offset_us = a_offset_us
+    def __init__(self, remote_offset_us=-160.0):
+        self.edges = {}              # local edge realtime (us) -> the edge on this clock (us)
+        self.remote_offset_us = remote_offset_us
 
-    def add_b(self, fr):
+    def add_local(self, fr):
         if fr["locked"] and fr["since"] >= 0 and fr["edge"] > 0:
             self.edges[fr["edge"]] = fr["ts"] - fr["since"]
             if len(self.edges) > 40:
                 for k in sorted(self.edges)[:-20]:
                     del self.edges[k]
 
-    def frame_time(self, fr):
-        """Camera A frame's timestamp on this clock (B's convention), or None."""
+    def remote_time(self, fr):
+        """A remote frame's timestamp on this clock, or None."""
         if not fr["locked"] or fr["since"] < 0 or fr["edge"] <= 0:
             return None
         best = None
@@ -115,7 +121,7 @@ class ClockMap:
             d = abs(e - fr["edge"])
             if d < MATCH_EDGE_US and (best is None or d < best[0]):
                 best = (d, mono)
-        return None if best is None else best[1] + fr["since"] + self.a_offset_us
+        return None if best is None else best[1] + fr["since"] + self.remote_offset_us
 
 
 class EKF:
@@ -286,21 +292,34 @@ class Fusion:
     """Mode machine + filter. on_a / on_b take parsed frame lines (B's on this clock already) and
     return commands [(cam, message)]; aim_point gives where to aim."""
 
-    def __init__(self, S, q=1e10, a_px=1.5, b_px=1.0, lost_runs=5, gate_nis=16.0, a_offset_us=-160.0,
-                 depth=(200.0, 6000.0), init_gap=40.0, confirm_us=50_000, a_period_us=20_000.0,
-                 b_period_us=2_500.0, margin_a=20.0, hint_us=20_000, reject_us=1_000_000, confirm_frames=2):
+    def __init__(self, S, q=1e10, a_px=1.5, b_px=1.0, lost_runs=5, gate_nis=16.0, remote_offset_us=-160.0,
+                 depth=(200.0, 6000.0), init_gap=40.0, confirm_us=50_000, a_slow_us=10_000.0, a_age_us=25_000.0,
+                 b_old_us=25_000.0, b_period_us=2_500.0, margin_a=20.0, hint_us=20_000, pred_a_us=4_000, reject_us=1_000_000,
+                 confirm_frames=2, a_lost_us=60_000.0, b_lost_us=60_000.0, acam_cal="B", local="A"):
+        """acam_cal: the stereo calibration's camera ("A" or "B") that camera A (acam, the switching
+        full-resolution camera) is; camera B (fastcam, 640x400 bands) is the other one. local: the
+        camera ("A" or "B") on this Pi, whose frames give the clock; the other is remote.
+        Since 2026-12-08: acam on the Pi 4B (calibration camera B, local), fastcam on the Pi 3B."""
         self.S = S
         self.ekf = EKF(q)
-        self.clock = ClockMap(a_offset_us)
+        self.clock = ClockMap(remote_offset_us)
+        self.local = local
         self.lost_runs, self.gate, self.depth, self.init_gap = lost_runs, gate_nis, depth, init_gap
-        self.confirm_us, self.a_period, self.b_period, self.margin_a = confirm_us, a_period_us, b_period_us, margin_a
-        self.hint_us, self.reject_us, self.confirm_frames = hint_us, reject_us, confirm_frames
+        self.confirm_us, self.b_period, self.margin_a = confirm_us, b_period_us, margin_a
+        self.b_old_us, self.b_lost = b_old_us, b_lost_us
+        self.a_slow, self.a_age, self.a_lost = a_slow_us, a_age_us, a_lost_us
+        self.t_a_start = None        # TRACK start, for camera A's loss rule
+        self.hint_us, self.pred_a_us, self.reject_us, self.confirm_frames = hint_us, pred_a_us, reject_us, confirm_frames
         self.cand_hits = []          # CONFIRM: (t, P) of camera B frames that agreed
-        fA, fB = float(S.KA[1, 1]), float(S.KB[1, 1])
+        self.Rt = np.asarray(S.R, float).T                    # calibration B from A: Q = Rt (P - t)
+        self.tvec = np.asarray(S.t, float).reshape(3)
+        self.acam_cal = acam_cal
+        cal = {"A": (self._h_calA, S.KA, S.dA), "B": (self._h_calB, S.KB, S.dB)}
+        self._hA, self.KA_, self.dA_ = cal[acam_cal]                      # camera A's (acam's) model
+        self._hB, self.KB_, self.dB_ = cal["B" if acam_cal == "A" else "A"]
+        fA, fB = float(self.KA_[1, 1]), float(self.KB_[1, 1])
         self.RA = np.eye(2) * (a_px / fA) ** 2
         self.RB = np.eye(2) * (2 * b_px / fB) ** 2          # b_px in 640x400 px
-        self.Rt = np.asarray(S.R, float).T                    # B from A: Q = Rt (P - t)
-        self.tvec = np.asarray(S.t, float).reshape(3)
         self.mode = ACQUIRE
         self.runs_missed = {"A": 0, "B": 0}
         self.cand = None             # CONFIRM: (uA, vA, t_A, t_until)
@@ -309,56 +328,81 @@ class Fusion:
         self.t_meas = None           # last accepted measurement (us)
         self.n_A = self.n_B = 0      # accepted measurements since the filter started
         self.t_a_used = None         # camera A's last accepted measurement (us): the depth's age
-        self.expo_A = 10000.0
-        self.expo_B = 1000.0
+        self.t_b_used = None         # camera B's last accepted measurement (us)
+        self.expo_A = 9750.0
         self.last_b = None
         self.last_a_t = None         # camera A's last frame timestamp on this clock
+        self.a_fast = 1250.0         # camera A's fast-mode frame period (us), from its frames
+        self.last_a_fast = False     # its last frame was a fast-mode (band) frame
+        self.last_pred_a = -1e18     # when the last "pred" went to camera A (this clock, us)
         self.last_a_r = 15.0         # its object radius, px
         self.row = {}
         self.stats = dict(acq=0, confirm_ok=0, confirm_fail=0, lost=0, a_used=0, b_used=0, a_frames=0, b_frames=0,
-                          a_unmapped=0, a_old=0, a_gated=0, b_gated=0)
+                          a_unmapped=0, b_unmapped=0, a_old=0, a_gated=0, b_gated=0)
 
-    # ---- camera models (normalised, undistorted coordinates)
+    # ---- camera models (normalised, undistorted coordinates). The filter's frame is the stereo
+    #      calibration's camera A (the galvo calibration's frame too). "A" / "B" in this class are
+    #      the cameras' roles (A = acam, B = fastcam); acam_cal says which calibration camera acam is.
     @staticmethod
-    def _hA(p):
+    def _h_calA(p):
         x, y, z = p
         return np.array([x / z, y / z]), np.array([[1 / z, 0, -x / z / z], [0, 1 / z, -y / z / z]])
 
-    def _hB(self, p):
+    def _h_calB(self, p):
         Q = self.Rt @ (p - self.tvec)
         x, y, z = Q
         J = np.array([[1 / z, 0, -x / z / z], [0, 1 / z, -y / z / z]]) @ self.Rt
         return np.array([x / z, y / z]), J
 
     def zA(self, u, v):
-        return undistort_full(u, v, self.S.KA, self.S.dA)
+        """Camera A (acam) pixel, 1280x800 -> normalised coordinates of its calibration camera."""
+        return undistort_full(u, v, self.KA_, self.dA_)
 
     def zB(self, u6, v6):
-        return undistort_full(2 * u6 + 0.5, 2 * v6 + 0.5, self.S.KB, self.S.dB)
+        """Camera B (fastcam) pixel, 640x400 -> normalised coordinates of its calibration camera."""
+        return undistort_full(2 * u6 + 0.5, 2 * v6 + 0.5, self.KB_, self.dB_)
 
-    def t_of_a(self, fr):
-        t = self.clock.frame_time(fr)
-        if t is None:
-            return None
-        self.expo_A = fr["expo"] or self.expo_A
-        return t - (self.expo_A - self.expo_B) / 2
+    def frame_t(self, fr, cam):
+        """Frame of camera cam -> its time on this clock in the convention of a 1 ms exposure's
+        timestamp (EXPO_REF): timestamp - (exposure - EXPO_REF) / 2, so frames of any exposure
+        compare by their middle of exposure. None for a remote frame that can't be mapped yet."""
+        if cam == self.local:
+            self.clock.add_local(fr)
+            t = fr["ts"]
+        else:
+            t = self.clock.remote_time(fr)
+            if t is None:
+                return None
+        return t - ((fr["expo"] or EXPO_REF) - EXPO_REF) / 2
 
     # ---- geometry helpers
-    def project(self, P):
-        """3D point -> (uA, vA) 1280x800 and (uB, vB) 640x400."""
+    def _cal_px(self, P):
         uA, vA, uB, vB = self.S.project(np.asarray(P, float))
-        return (float(uA[0]), float(vA[0])), ((float(uB[0]) - 0.5) / 2, (float(vB[0]) - 0.5) / 2)
+        return (uA, vA), (uB, vB)
+
+    def project(self, P):
+        """3D point (or N x 3) -> camera A (acam) pixel 1280x800 and camera B (fastcam) pixel 640x400."""
+        a, b = self._cal_px(P)
+        if self.acam_cal == "B":
+            a, b = b, a
+        return (float(a[0][0]), float(a[1][0])), ((float(b[0][0]) - 0.5) / 2, (float(b[1][0]) - 0.5) / 2)
 
     def ray_in_b(self, uA, vA):
         """Camera A pixel's view ray over the depth range as a segment in camera B (640x400)."""
         x, y = self.zA(uA, vA)
         d = np.array([x, y, 1.0])
         z0, z1 = max(self.depth[0], 300.0), self.depth[1]
-        uA_, vA_, uB, vB = self.S.project(np.array([d * z0, d * z1]))
+        P = np.array([d * z0, d * z1])                       # in acam's calibration camera
+        if self.acam_cal == "B":
+            P = P @ np.asarray(self.S.R, float).T + self.tvec   # -> calibration camera A: P = R Q + t
+        a, b = self._cal_px(P)
+        uB, vB = a if self.acam_cal == "B" else b
         return ((uB[0] - 0.5) / 2, (vB[0] - 0.5) / 2, (uB[1] - 0.5) / 2, (vB[1] - 0.5) / 2)
 
     def triangulate(self, za, zb):
-        """Normalised A and B coordinates -> (P, gap mm)."""
+        """Normalised camera A (acam) and camera B (fastcam) coordinates -> (P, gap mm)."""
+        if self.acam_cal == "B":
+            za, zb = zb, za                                  # -> calibration A, calibration B
         a = np.array([za[0], za[1], 1.0])
         a /= np.linalg.norm(a)
         b = np.asarray(self.S.R, float) @ np.array([zb[0], zb[1], 1.0])
@@ -382,14 +426,20 @@ class Fusion:
         self.row["event"] = why
         out += [("A", "acq"), ("B", "idle")]
 
-    def _run(self, cam, ok, out):
-        """One search run (a frame of camera cam) in TRACK."""
+    def _run(self, cam, ok, out, t=None):
+        """One search run (a frame of camera cam at time t) in TRACK. Camera B: lost_runs frames in a
+        row without the object end the track. Camera A: a_lost_us without an accepted measurement
+        (its frames come at ~800 fps in fast mode and 100 fps in slow mode, so frames don't count)."""
         if ok:
             self.runs_missed[cam] = 0
             return
         self.runs_missed[cam] += 1
-        if self.runs_missed[cam] >= self.lost_runs:
-            self._to_acquire(out, f"lost: {self.lost_runs} runs of camera {cam} without the object")
+        if cam == "B" and self.runs_missed[cam] >= self.lost_runs:
+            self._to_acquire(out, f"lost: {self.lost_runs} runs of camera B without the object")
+        elif cam == "A" and t is not None:
+            last = self.t_a_used if self.t_a_used is not None else self.t_a_start
+            if last is not None and t - last > self.a_lost:
+                self._to_acquire(out, f"lost: no camera A measurement for {self.a_lost / 1000:.0f} ms")
 
     def _pick(self, t, h, R, zs):
         """The candidate with the smallest NIS at time t: (index, nis) or (None, inf)."""
@@ -401,15 +451,22 @@ class Fusion:
         return best
 
     def on_b(self, fr, now):
-        """A camera B frame (this Pi). Returns commands."""
+        """A camera B (fastcam) frame. Returns commands."""
         out = []
         self.stats["b_frames"] += 1
-        self.clock.add_b(fr)
-        self.expo_B = fr["expo"] or self.expo_B
         self.last_b = fr
-        t = fr["ts"]
+        t = self.frame_t(fr, "B")
         cands = [(u, v) for u, v, _ in fr["cands"]]
         self.row = dict(cam="B", t=t, n=len(cands), uv=None, nis=math.nan, used=0)
+        if t is None:
+            self.stats["b_unmapped"] += 1
+            return out
+        if self.mode == TRACK and self.ekf.n and (t < self.ekf.t - self.b_old_us or self.ekf.state_at(t) is None):
+            # far behind the filter (camera B's lines came late, e.g. the Pi 3B throttled): neither a
+            # measurement nor a miss. Late lines would end the track, and each would replay the camera
+            # A updates since its time: once the fusion falls behind, that kept it behind
+            self.stats["b_old"] = self.stats.get("b_old", 0) + 1
+            return out
         if self.mode == TRACK and self.ekf.n:
             zs = [self.zB(u, v) for u, v in cands]
             i, n = self._pick(t, self._hB, self.RB, zs) if zs else (None, math.inf)
@@ -419,6 +476,7 @@ class Fusion:
                 self.row["used"] = 1
                 self.stats["b_used"] += 1
                 self.n_B += 1
+                self.t_b_used = max(self.t_b_used or t, t)
                 self.t_meas = max(self.t_meas or t, t)
                 # camera B should follow this blob
                 u, v = cands[i]
@@ -466,6 +524,8 @@ class Fusion:
                 self.runs_missed = {"A": 0, "B": 0}
                 self.n_A, self.n_B = 0, 1
                 self.t_a_used = None
+                self.t_b_used = t
+                self.t_a_start = t
                 self.t_meas = t
                 self.stats["confirm_ok"] += 1
                 self.row.update(event=f"confirmed at {P[0]:.0f} {P[1]:.0f} {P[2]:.0f} mm (gap {gap:.1f} mm)", used=1, uv=(u, v))
@@ -477,14 +537,18 @@ class Fusion:
                 self._to_acquire(out, "candidate not confirmed by camera B")
         return out
 
-    def _pred_a(self, t_ref):
-        """'pred' for camera A's next frame: the filter at that frame's middle of exposure."""
+    def _pred_a(self, t_ref, slow=True):
+        """'pred' for camera A: the filter at the middle of exposure of camera A's first frame after
+        t_ref (the time the command gets there), projected, with a 3 sigma window. slow: that frame
+        is a slow-mode frame (whole frame, 100 fps, ~10 ms exposure), else a fast band frame."""
         if self.ekf.n == 0 or self.last_a_t is None:
             return []
-        t_next = self.last_a_t + self.a_period
-        while t_next < t_ref:
-            t_next += self.a_period
-        st = self.ekf.state_at(t_next - (self.expo_A - self.expo_B) / 2)     # its middle of exposure
+        period = self.a_slow if slow else self.a_fast
+        expo = self.expo_A if slow == (not self.last_a_fast) else (9750.0 if slow else 1000.0)
+        t_next = self.last_a_t + period
+        if t_next < t_ref:
+            t_next += period * math.ceil((t_ref - t_next) / period)
+        st = self.ekf.state_at(t_next - (expo - EXPO_REF) / 2)     # its middle of exposure
         if st is None:
             return []
         x, Pc = st
@@ -501,23 +565,48 @@ class Fusion:
             J[:, k] = (u2 - u, v2 - v)
         C = J @ Pc[:3, :3] @ J.T
         vel = J @ x[3:6]                                     # px/s
-        e = self.expo_A / 1e6
+        e = expo / 1e6
         r = self.last_a_r
         hu = r + 3 * math.sqrt(max(C[0, 0], 0)) + abs(vel[0]) * e / 2 + self.margin_a
         hv = r + 3 * math.sqrt(max(C[1, 1], 0)) + abs(vel[1]) * e / 2 + self.margin_a
         return [("A", f"pred {u:.1f} {v:.1f} {hu:.1f} {hv:.1f}")]
 
+    def _steer_a(self, fr, now, ok, uv):
+        """Camera A finds its own way in fast mode (band, own filter). It gets a "pred" when it
+        missed (after 2 misses it searches whole frames at 100 fps, starting at the pred), when it
+        searches whole frames, or when it follows something else than the blob the filter took."""
+        if now - self.last_pred_a < self.pred_a_us:
+            return []
+        slow = fr["miss"] >= 1 or fr["cmode"] != 0 or fr["h"] >= 800
+        wrong = False
+        if fr["trk"] == 1 and not slow:
+            r = max(fr["tr"], 8.0)
+            if uv is not None:
+                wrong = math.hypot(fr["tu"] - uv[0], fr["tv"] - uv[1]) > max(24.0, 2 * r)
+            elif not ok and self.n_A >= 3:
+                wrong = True                 # it found something, but not what the filter expects
+        if not (slow or wrong):
+            return []
+        self.last_pred_a = now
+        return self._pred_a(now + 2000, slow=slow)
+
     def on_a(self, fr, now):
-        """A camera A frame (from the Pi 3B). Returns commands."""
+        """A camera A (acam) frame. Returns commands."""
         out = []
         self.stats["a_frames"] += 1
-        t = self.t_of_a(fr)
+        t = self.frame_t(fr, "A")
+        if t is not None:
+            self.expo_A = fr["expo"] or self.expo_A
         cands = [(u, v) for u, v, _ in fr["cands"]]
         self.row = dict(cam="A", t=t, n=len(cands), uv=None, nis=math.nan, used=0)
         if t is None:
             self.stats["a_unmapped"] += 1
             return out
-        self.last_a_t = t + (self.expo_A - self.expo_B) / 2       # frame timestamp (pred adds the shift again)
+        ts_a = t + (self.expo_A - EXPO_REF) / 2                # frame timestamp (pred adds the shift again)
+        fast = fr["h"] < 800 and fr["cmode"] == 0
+        if fast and self.last_a_fast and self.last_a_t is not None and 0 < ts_a - self.last_a_t < 5000:
+            self.a_fast += 0.1 * (ts_a - self.last_a_t - self.a_fast)
+        self.last_a_t, self.last_a_fast = ts_a, fast
         if fr["tr"] > 0:
             self.last_a_r = fr["tr"]
         if self.mode == TRACK and self.ekf.n and self.n_A == 0:
@@ -544,9 +633,9 @@ class Fusion:
                         self.t_a_used = t
                         self.stats["a_used"] += 1
                         self.row.update(uv=uv, used=1, event=f"depth from camera A: {P[2]:.0f} mm (gap {gap:.1f} mm)")
-            self._run("A", ok, out)
+            self._run("A", ok, out, t)
             if self.mode == TRACK:
-                out += self._pred_a(now)
+                out += self._steer_a(fr, now, ok, None)
         elif self.mode == TRACK and self.ekf.n:
             zs = [self.zA(u, v) for u, v in cands]
             i, n = self._pick(t, self._hA, self.RA, zs) if zs else (None, math.inf)
@@ -563,9 +652,13 @@ class Fusion:
                     self.stats["a_old"] += 1
             elif i is not None:
                 self.stats["a_gated"] += 1
-            self._run("A", ok, out)
+            self._run("A", ok, out, t)
             if self.mode == TRACK:
-                out += self._pred_a(now)
+                out += self._steer_a(fr, now, ok, cands[i] if ok else None)
+        elif self.mode == CONFIRM and now > self.cand[3] + 4 * self.b_period:
+            # no camera B frame ended it (camera B silent or off this clock): don't wait forever
+            self.rejected.append((self.cand[0], self.cand[1], now + self.reject_us))
+            self._to_acquire(out, "candidate not confirmed: no camera B frames")
         elif self.mode == ACQUIRE:
             self.rejected = [r for r in self.rejected if r[2] > now]
             if fr["cmode"] in (1, 0) and cands:
@@ -579,10 +672,13 @@ class Fusion:
                     seg = self.ray_in_b(uA, vA)
                     self.row.update(event=f"candidate at {uA:.0f} {vA:.0f} in camera A", uv=(uA, vA))
                     out.append(("B", "line %.1f %.1f %.1f %.1f %.1f" % (*seg, 10 + max(fr["tr"], 6.0) / 2)))
+        if self.mode == TRACK and self.t_b_used is not None and t - self.t_b_used > self.b_lost:
+            # camera B silent (stopped, or its lines lost): camera A alone doesn't hold the depth
+            self._to_acquire(out, f"lost: no camera B measurement for {self.b_lost / 1000:.0f} ms")
         return out
 
-    def ready(self, sd_lat=10.0, sd_depth=25.0, a_age=2.5):
-        """Enough to aim: tracking, camera A agreed within the last a_age of its frame periods (only
+    def ready(self, sd_lat=10.0, sd_depth=25.0):
+        """Enough to aim: tracking, camera A agreed within the last a_age_us (only
         camera A fixes the depth: without it the depth drifts on camera B's rays alone), and the
         position is settled: sd below sd_lat mm sideways and sd_depth mm in depth up to 1 m (beyond,
         times z / 1 m and (z / 1 m)^2, like the measurement error). After a wrong start (camera A's
@@ -590,7 +686,7 @@ class Fusion:
         camera A has confirmed it, or it is dropped after lost_runs camera A frames."""
         if not (self.mode == TRACK and self.ekf.n >= 3 and self.n_A >= 1 and self.t_a_used is not None):
             return False
-        if self.ekf.t - self.t_a_used > a_age * self.a_period + (self.expo_A - self.expo_B) / 2:
+        if self.ekf.t - self.t_a_used > self.a_age + (self.expo_A - EXPO_REF) / 2:
             return False
         x, P = self.ekf.x, self.ekf.P
         k = max(1.0, x[2] / 1000.0)

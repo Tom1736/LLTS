@@ -1,6 +1,7 @@
 // fastcam: the fast camera of the dual-rate pipeline (plan.md, tools/track/follow3d_dual.py).
-// Runs on the Pi 4B (camera B), started by follow3d_dual.py; the slow camera is slowcam.c on the
-// Pi 3B. A copy of aimcam_crop.c (which stays as it is for follow3d_crop.py) with these changes:
+// Camera B; runs on the Pi 3B since 2026-12-08 (fastcam.sh: lines over the UART -t and UDP -u to the
+// Pi 4B, commands from both); camera A is acam.c on the Pi 4B under follow3d_dual.py. A copy of
+// aimcam_crop.c (which stays as it is for follow3d_crop.py) with these changes:
 //
 // Band (crop): as aimcam_crop, 640x400 skipping mode, a band of rows at 400 fps (-f), moved with
 //   the camera's own constant-acceleration filter, written under group hold by the writer thread.
@@ -20,14 +21,18 @@
 //   dark pixels 2^-D, the target's box left out), after the flicker scaling, and the thresholds
 //   are rebuilt -F rows per frame.
 // Idle ("idle" command): acquisition is the slow camera's job, so this camera stops searching;
-//   the band keeps sweeping the frame so the background stays current. "track" ends it; "line"
+//   the band (-y rows high, so idle frames stay cheap) keeps sweeping the frame so the background
+//   stays current. "track" ends it; "line"
 //   (the slow camera's view ray) and "hint" end it too and put the band there.
+//   "idle", "line" and "hint" also end "sweep" (search only, set for the galvo zero): before, a
+//   "line" after the zero left the band unsearched and camera A's candidates were never confirmed.
 // Frame line: aimcam_crop's, then " miss since_us wx0 wy0 wx1 wy1 grow cmode drops expo_us" as
-//   slowcam's (cmode 0 following / searching, 2 idle; drops 0; since_us: frame timestamp minus
+//   acam's (cmode 0 following / searching, 2 idle; drops 0; since_us: frame timestamp minus
 //   its reference edge).
 //
 // usage: fastcam [aimcam_crop's options, but -x = misses in a row before the target is dropped (5)]
 //                [-A] [-G grow (2)] [-a shift (7)] [-D dark_shift (11)] [-F refresh_rows (16)]
+//                [-Z: keep still dark blobs in the learned background (no det3_fill_static)]
 // build: gcc -O3 -Wall -pthread -o fastcam fastcam.c -lm
 #define _GNU_SOURCE
 #include <errno.h>
@@ -390,10 +395,10 @@ int main(int argc, char **argv) {
     D.shift = 7; D.dark_shift = 11;
     int expo = 125, gain = 154, minc = 40, nmax = 0, o, hmin = 48, hmax = -1, hsearch = 160;
     const char *peer = NULL, *tty = NULL, *save_bg = NULL, *wdir = NULL, *rdir = NULL;
-    int nsaved = 0, rec_every = 3;
+    int nsaved = 0, rec_every = 0;                 // 0: 3, or 4 when 3 is a multiple of the flicker phases
     double t_saved = 0;
-    int baud = 3000000, gline = 17, use_sync = 1, ctrl_port = 0;
-    while ((o = getopt(argc, argv, "f:e:g:r:m:b:d:c:n:l:Su:t:B:O:k:C:vy:Y:h:p:q:x:Ls:w:R:N:AG:a:D:F:")) != -1) switch (o) {
+    int baud = 3000000, gline = 17, use_sync = 1, ctrl_port = 0, fill_static = 1;
+    while ((o = getopt(argc, argv, "f:e:g:r:m:b:d:c:n:l:Su:t:B:O:k:C:vy:Y:h:p:q:x:Ls:w:R:N:AG:a:D:F:Z")) != -1) switch (o) {
         case 'f': fps = atof(optarg); break;
         case 'e': expo = atoi(optarg); break;
         case 'g': gain = atoi(optarg); break;
@@ -405,6 +410,7 @@ int main(int argc, char **argv) {
         case 'n': nmax = atoi(optarg); break;
         case 'l': gline = atoi(optarg); break;
         case 'S': use_sync = 0; break;
+        case 'Z': fill_static = 0; break;
         case 'u': peer = optarg; break;
         case 't': tty = optarg; break;
         case 'B': baud = atoi(optarg); break;
@@ -443,12 +449,15 @@ int main(int argc, char **argv) {
     if (hmin < 16 || hmin > hmax) { fprintf(stderr, "need 16 <= -y <= -Y\n"); return 1; }
     if (expo < 1 || expo > vts_lo - 30) { fprintf(stderr, "exposure must be 1..%d lines at this fps\n", vts_lo - 30); return 1; }
     int hlearn = hmax >= 200 ? 200 : hmax, nlearn = (H + hlearn - 1) / hlearn;
+    // idle sweep: narrow bands, so idle frames stay cheap (on the Pi 3B each band row costs ~15-20 us)
+    int hidle = hmin, nidle = (H + hidle - 1) / hidle;
     int ov = 48, npos = hsearch >= H ? 1 : (H - ov + (hsearch - ov) - 1) / (hsearch - ov);
     if (npos < 2 && hsearch < H) npos = 2;
     int nph = fabs(fps / 100 - lround(fps / 100)) < 1e-6 && lround(fps / 100) <= MAXPH ? (int)lround(fps / 100) : 1;
     if (grow < 1.1) grow = 1.1;
     if (lost_runs < 1) lost_runs = 1;
     if (D.shift < 1 || D.dark_shift < D.shift || ref_rows < 1) { fprintf(stderr, "need 1 <= -a <= -D, -F >= 1\n"); return 1; }
+    if (rec_every == 0) rec_every = nph > 1 && 3 % nph == 0 ? 4 : 3;
     if (rec_every < 1 || (nph > 1 && rec_every % nph == 0)) {
         fprintf(stderr, "-N %d: must be >= 1 and not a multiple of %d (the flicker cycle)\n", rec_every, nph);
         return 1;
@@ -494,7 +503,9 @@ int main(int argc, char **argv) {
         if ((cfd_ctrl = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0)) < 0 || bind(cfd_ctrl, (struct sockaddr *)&ca, sizeof ca) < 0)
             die("control port (-C)");
     }
-    if (mlockall(MCL_CURRENT | MCL_FUTURE) < 0) { /* needs sudo; fine without */ }
+    // Lock memory only as root: as a normal user MCL_FUTURE can succeed under the 8 MB
+    // RLIMIT_MEMLOCK and then make every later allocation (the background learn) fail.
+    if (geteuid() == 0 && mlockall(MCL_CURRENT | MCL_FUTURE) < 0) { /* fine without */ }
     struct sched_param spar = {.sched_priority = 50};
     sched_setscheduler(0, SCHED_FIFO, &spar);
 
@@ -640,17 +651,17 @@ int main(int argc, char **argv) {
                 sweep_only = 1; tg.state = 0;
                 printf("# search only (command)\n");
             } else if (!strncmp(s, "idle", 4)) {
-                idle = 1; tg.state = 0; miss = 0;
+                idle = 1; sweep_only = 0; tg.state = 0; miss = 0;
                 printf("# idle (command)\n");
             } else if (!strncmp(s, "track", 5)) {
                 sweep_only = 0; idle = 0;
                 printf("# following targets (command)\n");
             } else if (sscanf(s, "hint %lf %lf %lf", &u, &v, &r) == 3) {
-                hint_u = u; hint_v = v; hint_r = r; hint_t = now_us(); hint_line = 0; idle = 0;
+                hint_u = u; hint_v = v; hint_r = r; hint_t = now_us(); hint_line = 0; idle = 0; sweep_only = 0;
             } else {
                 double u2, v2;
                 if (sscanf(s, "line %lf %lf %lf %lf %lf", &u, &v, &u2, &v2, &r) == 5) {
-                    hint_u = u; hint_v = v; hint_u2 = u2; hint_v2 = v2; hint_r = r; hint_t = now_us(); hint_line = 1; idle = 0;
+                    hint_u = u; hint_v = v; hint_u2 = u2; hint_v2 = v2; hint_r = r; hint_t = now_us(); hint_line = 1; idle = 0; sweep_only = 0;
                 }
             }
             fflush(stdout);
@@ -716,10 +727,14 @@ int main(int argc, char **argv) {
             double t_m = bnd[1] + GH_LEAD_US;
             int mlabel = lab.ref_ok ? (int)(((mi + 1) % fsy.N + fsy.N) % fsy.N) : (int)(mseq % 1000);
             int ny0, nh;
-            if (learning || idle) {
+            if (learning) {
                 int k = (int)((mseq / (nph > 1 ? nph : 2)) % nlearn);
                 nh = hlearn;
                 ny0 = nlearn > 1 ? (int)lround(k * (double)(H - hlearn) / (nlearn - 1)) : 0;
+            } else if (idle) {
+                int k = (int)((mseq / (nph > 1 ? nph : 2)) % nidle);
+                nh = hidle;
+                ny0 = nidle > 1 ? (int)lround(k * (double)(H - hidle) / (nidle - 1)) : 0;
             } else if (fixed) {
                 ny0 = fix_y0; nh = fix_h;
             } else if (tg.state) {
@@ -746,7 +761,7 @@ int main(int argc, char **argv) {
             } else if (hint_t > t0 - 100e3) {
                 double va = hint_line && hint_v2 < hint_v ? hint_v2 : hint_v, vb = hint_line && hint_v2 > hint_v ? hint_v2 : hint_v;
                 nh = 2 * (int)ceil((vb - va) / 2 + hint_r + 30);
-                if (nh < hsearch) nh = hsearch;
+                if (nh < hmin) nh = hmin;           // not hsearch: a 160-row band is too slow on the Pi 3B
                 if (nh > hmax) nh = hmax;
                 ny0 = (int)lround((va + vb) / 2 - nh / 2.0);
             } else {
@@ -787,6 +802,14 @@ int main(int argc, char **argv) {
             learn_frames++;
             if (det3_learn_ready(&D, CALIB_N)) {
                 int blind = det3_learn_finish(&D);
+                if (fill_static) {                   // a still object there during the learn: out of the background
+                    double fu[8], fv[8];
+                    int nf = det3_fill_static(&D, fu, fv, 8);
+                    blind = det3_refresh_all(&D);
+                    printf("# background: %d still dark blob(s) taken out of it (-Z: keep them)", nf);
+                    for (int k = 0; k < nf && k < 8; k++) printf(" %.0f,%.0f", fu[k], fv[k]);
+                    printf("\n");
+                }
                 printf("# background learned: %d px (%.1f%%) too dark; updated continuously from now on\n", blind, 100.0 * blind / FS);
                 if (save_bg) {
                     char tp[512];

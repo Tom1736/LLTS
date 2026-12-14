@@ -1,0 +1,22 @@
+{
+  "gain_rad_per_V": [
+    0.03283101864302691,
+    -0.033877257383048705
+  ],
+  "offset_V": [
+    4.229572827283726,
+    3.6123304087233614
+  ],
+  "dac_channel_for_mirror": [
+    1,
+    0
+  ],
+  "roll_deg": 2.5276020529548497,
+  "hyst_half_band_rad": [
+    -0.0006020241609088458,
+    0.0004296468408158062
+  ],
+  "model": "mirror angle [rad] = gain*(V[chan]-offset) + hyst*s[chan]; s = +1/-1 = last move of that channel up/down; optical = 2 x mirror",
+  "geometry": "CAD (llts_head.scad), mirror gap 10.5 mm, frame = camera A",
+  "source": "recordings/calib-2026-12-10b-fast"
+}

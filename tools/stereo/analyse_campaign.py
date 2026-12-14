@@ -5,6 +5,10 @@ Writes <campaign>/results.json, <campaign>/summary.txt and figures, and the cali
 calib/<name>/ (stereo.json, galvo.json, wall.json) with --save <name>.
 
 usage: python3 analyse_campaign.py <campaign_dir> [--save <name>] [--stereo calib/<x>/stereo.json]
+                                   [--distance mm]
+--distance: camera B's yaw from a measured distance instead of the CAD value: the laser spots within
+100 px of camera A's image centre are triangulated at that distance from camera A (median). The
+epipolar error barely constrains yaw (a horizontal baseline), and a wrong yaw scales every depth.
 """
 import argparse
 import json
@@ -72,6 +76,28 @@ def fit_pitch_roll(S, uv):
     return r.x, np.sqrt(np.diag(cov))
 
 
+def fit_yaw_to_distance(S, uv, dist_mm):
+    """Yaw (pitch/roll refitted for each) so that the spots near camera A's centre lie at dist_mm."""
+    near = np.hypot(uv[:, 0] - 640, uv[:, 1] - 400) < 100
+    if near.sum() < 3:
+        near = np.argsort(np.hypot(uv[:, 0] - 640, uv[:, 1] - 400))[:5]
+
+    def dist(yaw):
+        S.set_rotation(S.pitch, yaw, S.roll)
+        fit_pitch_roll(S, uv)
+        P, _ = S.triangulate(*uv[near].T)
+        return float(np.median(np.linalg.norm(P, axis=1)))
+    lo, hi = np.radians(-6.0), np.radians(8.0)          # distance falls as yaw grows
+    for _ in range(40):
+        mid = (lo + hi) / 2
+        d = dist(mid)
+        if not np.isfinite(d) or d > dist_mm or d < 0:
+            lo = mid
+        else:
+            hi = mid
+    return (lo + hi) / 2, dist((lo + hi) / 2), int(np.size(uv[near]) // 4)
+
+
 def check(cal, V, P, S, label):
     miss = np.array([cal.miss_mm(*v, p, s) for v, p, s in zip(V, P, S)])
     rng = np.linalg.norm(P - cal.g.m2, axis=1)
@@ -86,6 +112,8 @@ def main():
     ap.add_argument("campaign")
     ap.add_argument("--save")
     ap.add_argument("--stereo", help="use this stereo.json instead of fitting pitch/roll")
+    ap.add_argument("--distance", type=float, help="measured distance (mm) from camera A to the wall at "
+                    "its image centre: camera B's yaw from it instead of the CAD value")
     a = ap.parse_args()
     C = a.campaign
     runs = {n: Run(os.path.join(C, n)) for n in sorted(os.listdir(C)) if os.path.exists(os.path.join(C, n, "galvo.txt"))}
@@ -113,6 +141,17 @@ def main():
         say(f"  CAD only: epipolar {e0.mean():+.2f} px mean, {e0.std():.2f} px sd")
         (pitch, roll), (sp, sr) = fit_pitch_roll(S, G.uv[gi])
         say(f"  camera B pitch {np.degrees(pitch):+.3f} deg (+-{np.degrees(sp):.3f}), roll {np.degrees(roll):+.3f} deg (+-{np.degrees(sr):.3f})")
+        if a.distance:
+            P0, _ = S.triangulate(*G.uv[gi].T)
+            c = np.argmin(np.hypot(G.uv[gi, 0] - 640, G.uv[gi, 1] - 400))
+            say(f"  with the CAD yaw the spot nearest camera A's centre is {np.linalg.norm(P0[c]):.0f} mm away")
+            yaw, d, nn = fit_yaw_to_distance(S, G.uv[gi], a.distance)
+            say(f"  camera B yaw {np.degrees(yaw):+.3f} deg from the measured distance {a.distance:.0f} mm "
+                f"({nn} spots near camera A's centre at {d:.0f} mm); pitch {np.degrees(S.pitch):+.3f}, roll {np.degrees(S.roll):+.3f}")
+            for dd in (a.distance - 200, a.distance + 200):
+                S2 = st.Stereo(S.pitch, S.yaw, S.roll)
+                y2, _, _ = fit_yaw_to_distance(S2, G.uv[gi], dd)
+                say(f"    at {dd:.0f} mm it would be {np.degrees(y2):+.3f} deg")
     e = S.epipolar_px(*G.uv[gi].T)
     u, v = (G.uv[gi, 0] - 640) / 640, (G.uv[gi, 1] - 400) / 400
     X = np.c_[np.ones_like(u), u, v, u * v, u * u, v * v]
@@ -315,11 +354,14 @@ def main():
     if a.save:
         dst = os.path.join(st.ROOT, "calib", a.save)
         os.makedirs(dst, exist_ok=True)
-        rel = lambda p: os.path.relpath(p, st.ROOT)  # noqa: E731
+        # '/' separators also when the fit runs on Windows: the Pis read these paths
+        rel = lambda p: os.path.relpath(p, st.ROOT).replace(os.sep, "/")  # noqa: E731
         json.dump(dict(pitch_deg=float(np.degrees(S.pitch)), roll_deg=float(np.degrees(S.roll)),
                        yaw_deg=float(np.degrees(S.yaw)), cal_A=rel(S.cal_A), cal_B=rel(S.cal_B),
-                       note="PROVISIONAL: pitch/roll from laser-spot epipolar error, yaw = CAD, both cameras "
-                            "use the Pi Zero's intrinsics. Replace with steps 0/1 (checkerboard).",
+                       note=("PROVISIONAL: pitch/roll from laser-spot epipolar error, yaw "
+                             + (f"from a measured distance of {a.distance:.0f} mm to the wall at camera A's centre"
+                                if a.distance and not a.stereo else "= CAD")
+                             + ", both cameras use the Pi Zero's intrinsics. Replace with steps 0/1 (checkerboard)."),
                        epipolar_rms_px=rms(e), source=rel(C)), open(f"{dst}/stereo.json", "w"), indent=2)
         json.dump(dict(cal7.to_dict(), model="mirror angle [rad] = gain*(V[chan]-offset) + hyst*s[chan]; "
                        "s = +1/-1 = last move of that channel up/down; optical = 2 x mirror",

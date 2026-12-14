@@ -1,0 +1,10 @@
+{
+  "pitch_deg": 1.4922280600924076,
+  "roll_deg": 2.042068446646262,
+  "yaw_deg": 1.519255144353337,
+  "cal_A": "calib/zero-2026-11-02/calibration.json",
+  "cal_B": "calib/zero-2026-11-02/calibration.json",
+  "note": "PROVISIONAL: pitch/roll from laser-spot epipolar error, yaw from a measured distance of 2800 mm to the wall at camera A's centre, both cameras use the Pi Zero's intrinsics. Replace with steps 0/1 (checkerboard).",
+  "epipolar_rms_px": 2.792212055406946,
+  "source": "recordings/calib-2026-12-10b-fast"
+}

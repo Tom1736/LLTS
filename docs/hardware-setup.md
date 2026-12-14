@@ -65,6 +65,7 @@ Seit 2026-11-30 hängt der GP8403-DAC am Pi 4B statt am Pi 3B.
 - **Pi-Netzteil:** eigenes 5-V/3-A-USB-C-Netzteil, nie aus der ±12-V-Versorgung oder dem MB102.
 - **Header-I2C und Kamera-I2C sind getrennte Busse** (die Kamera nutzt den Bus im CSI-Anschluss). ROI-Schreibzugriffe und DAC-Schreibzugriffe warten also nicht aufeinander.
 - Der Scope-Marker auf GPIO 27 (Pin 13) läuft auch auf dem Pi 4B: Der BCM2711 hat dieselben GPIO-Register (GPFSEL, GPSET0, GPCLR0) wie der BCM2837.
+- **Laser schalten (seit 2026-12-10): GPIO 26 (Pin 37).** Der Laser hängt an 5 V und wird über einen Transistor geschaltet, die Basis geht über 2 kΩ an GPIO 26. GPIO high = Laser an. Für [galvo_text.py](../tools/dac/galvo_text.py): `--laser-gpio 26`.
 - **Frei halten:** Pin 11/12 (GPIO17/18, Frame-Sync), GPIO14/15 (UART vom Zero), GPIO7-11 (SPI0, für einen späteren SPI-DAC mit LDAC).
 - **Skripte** liegen auf dem Pi 4B unter `~/llts/tools/dac` (Kopie von [tools/dac](../tools/dac/)).
 - **Kanäle:** Kanal 0 = X, Kanal 1 = Y. Bis 2026-11-30 war das am Aufbau vertauscht (Kanal 0 bewegte Y), die Leitungen wurden umgesteckt.
