@@ -60,6 +60,18 @@ EXTRA_T = (int, int, float, int, float, float, float, int, int, float, int, int,
 EXTRA_D = (0, 0, 1.0, 0, -1.0, -1.0, 0.0, 0, 0, -1.0, 0, 0, 0, 0, 0, 0, 0, 0.0)
 MATCH_EDGE_US = 50_000       # the two Pis' edges are the same edge if their realtimes are this close
 EXPO_REF = 1000.0            # frame times are in the convention of a 1 ms exposure's timestamp
+# Measured optically 2026-12-14 (timing_check.py, laser dot on a 2 Hz sine, 4 runs): camera A's
+# SLOW frames (9.75 ms) are 1.73-2.05 ms later than "timestamp - (exposure - 1 ms) / 2" says, for
+# bands of 64-240 rows alike; long-exposure frames get this back. Camera B against camera A's FAST
+# frames: +42..+140 us with no offset, so the remote offset is -100 us (was -160).
+SLOW_FIX_US = 1900.0
+SLOW_EXPO_US = 5000.0        # frames exposed longer than this are SLOW frames
+
+
+def expo_shift(expo):
+    """Frame timestamp minus its time in the EXPO_REF convention, us, for an exposure in us."""
+    e = expo or EXPO_REF
+    return (e - EXPO_REF) / 2 - (SLOW_FIX_US if e > SLOW_EXPO_US else 0.0)
 TRACK, ACQUIRE, CONFIRM = "track", "acquire", "confirm"
 
 
@@ -99,15 +111,31 @@ def undistort_full(u, v, K, dist, iters=10):
 class ClockMap:
     """The remote camera's (Pi 3B) frame times on this Pi's clock, through the reference edges both
     cameras see: the local camera's frames give each edge's time here (add_local), a remote frame
-    is its edge's time here + its since_us + remote_offset_us (remote_time)."""
+    is its edge's time here + its since_us + remote_offset_us (remote_time).
+    An edge the local camera hasn't reported yet (camera B's frames name a new edge ~1-20 ms before
+    camera A's next frame does: 16 % of camera B's frames were unmapped on 2026-12-14) is extrapolated
+    from the newest known edge by whole pulse periods (the pulse is the Pi 4B's hardware PWM, so its
+    period, measured here from consecutive local edges, is steady to well under a microsecond)."""
 
-    def __init__(self, remote_offset_us=-160.0):
+    PERIOD_US = 100_000.0
+
+    def __init__(self, remote_offset_us=-100.0):
         self.edges = {}              # local edge realtime (us) -> the edge on this clock (us)
         self.remote_offset_us = remote_offset_us
+        self.period = self.PERIOD_US # local clock us per pulse period, refined from the edges
+        self.n_extrap = 0
 
     def add_local(self, fr):
         if fr["locked"] and fr["since"] >= 0 and fr["edge"] > 0:
-            self.edges[fr["edge"]] = fr["ts"] - fr["since"]
+            mono = fr["ts"] - fr["since"]
+            if fr["edge"] not in self.edges and self.edges:
+                e0 = max(self.edges)
+                n = round((fr["edge"] - e0) / self.PERIOD_US)
+                if 1 <= n <= 3:
+                    p = (mono - self.edges[e0]) / n
+                    if abs(p / self.PERIOD_US - 1) < 1e-3:
+                        self.period += 0.1 * (p - self.period)
+            self.edges[fr["edge"]] = mono
             if len(self.edges) > 40:
                 for k in sorted(self.edges)[:-20]:
                     del self.edges[k]
@@ -121,6 +149,12 @@ class ClockMap:
             d = abs(e - fr["edge"])
             if d < MATCH_EDGE_US and (best is None or d < best[0]):
                 best = (d, mono)
+        if best is None and self.edges:            # a newer edge than the local camera has reported
+            e0 = max(self.edges)
+            n = round((fr["edge"] - e0) / self.PERIOD_US)
+            if 1 <= n <= 2 and abs(fr["edge"] - e0 - n * self.PERIOD_US) < MATCH_EDGE_US:
+                self.n_extrap += 1
+                best = (0, self.edges[e0] + n * self.period)
         return None if best is None else best[1] + fr["since"] + self.remote_offset_us
 
 
@@ -292,7 +326,7 @@ class Fusion:
     """Mode machine + filter. on_a / on_b take parsed frame lines (B's on this clock already) and
     return commands [(cam, message)]; aim_point gives where to aim."""
 
-    def __init__(self, S, q=1e10, a_px=1.5, b_px=1.0, lost_runs=5, gate_nis=16.0, remote_offset_us=-160.0,
+    def __init__(self, S, q=1e10, a_px=1.5, b_px=1.0, lost_runs=5, gate_nis=16.0, remote_offset_us=-100.0,
                  depth=(200.0, 6000.0), init_gap=40.0, confirm_us=50_000, a_slow_us=10_000.0, a_age_us=25_000.0,
                  b_old_us=25_000.0, b_period_us=2_500.0, margin_a=20.0, hint_us=20_000, pred_a_us=4_000, reject_us=1_000_000,
                  confirm_frames=2, a_lost_us=60_000.0, b_lost_us=60_000.0, acam_cal="B", local="A"):
@@ -324,6 +358,7 @@ class Fusion:
         self.runs_missed = {"A": 0, "B": 0}
         self.cand = None             # CONFIRM: (uA, vA, t_A, t_until)
         self.rejected = []           # (uA, vA, until)
+        self.fails = []              # (uA, vA, count, last time): spots whose candidates keep failing
         self.last_hint = {"A": -1e18, "B": -1e18}
         self.t_meas = None           # last accepted measurement (us)
         self.n_A = self.n_B = 0      # accepted measurements since the filter started
@@ -373,7 +408,7 @@ class Fusion:
             t = self.clock.remote_time(fr)
             if t is None:
                 return None
-        return t - ((fr["expo"] or EXPO_REF) - EXPO_REF) / 2
+        return t - expo_shift(fr["expo"])
 
     # ---- geometry helpers
     def _cal_px(self, P):
@@ -387,11 +422,21 @@ class Fusion:
             a, b = b, a
         return (float(a[0][0]), float(a[1][0])), ((float(b[0][0]) - 0.5) / 2, (float(b[1][0]) - 0.5) / 2)
 
-    def ray_in_b(self, uA, vA):
-        """Camera A pixel's view ray over the depth range as a segment in camera B (640x400)."""
+    def pred_px(self, cam, t):
+        """Where the filter puts the object at time t in camera cam's pixels (A 1280x800, B 640x400),
+        before that frame's update: the innovation logged with each frame is the blob minus this."""
+        st = self.ekf.state_at(t) if self.ekf.n else None
+        if st is None:
+            return None
+        a, b = self.project(st[0][:3])
+        return a if cam == "A" else b
+
+    def ray_in_b(self, uA, vA, z0=None, z1=None):
+        """Camera A pixel's view ray over the depth range (or z0..z1 mm) as a segment in camera B (640x400)."""
         x, y = self.zA(uA, vA)
         d = np.array([x, y, 1.0])
-        z0, z1 = max(self.depth[0], 300.0), self.depth[1]
+        z0 = max(self.depth[0], 300.0) if z0 is None else z0
+        z1 = self.depth[1] if z1 is None else z1
         P = np.array([d * z0, d * z1])                       # in acam's calibration camera
         if self.acam_cal == "B":
             P = P @ np.asarray(self.S.R, float).T + self.tvec   # -> calibration camera A: P = R Q + t
@@ -441,6 +486,22 @@ class Fusion:
             if last is not None and t - last > self.a_lost:
                 self._to_acquire(out, f"lost: no camera A measurement for {self.a_lost / 1000:.0f} ms")
 
+    def _reject(self, uA, vA, now):
+        """A camera A candidate that wasn't confirmed: skip that spot for reject_us, doubled for each
+        further failure there within a minute (up to 32x). 2026-12-14: 301 of 394 candidates failed,
+        mostly the same few spots at camera A's right and top edges (things camera B can't see at
+        the wall's depth), each blocking acquisition for up to confirm_us, again every second."""
+        self.fails = [f for f in self.fails if now - f[3] < 60e6]
+        k = 0
+        for i, f in enumerate(self.fails):
+            if math.hypot(f[0] - uA, f[1] - vA) <= 30:
+                k = f[2] + 1
+                self.fails[i] = (uA, vA, k, now)
+                break
+        else:
+            self.fails.append((uA, vA, 0, now))
+        self.rejected.append((uA, vA, now + self.reject_us * 2 ** min(k, 5)))
+
     def _pick(self, t, h, R, zs):
         """The candidate with the smallest NIS at time t: (index, nis) or (None, inf)."""
         best = (None, math.inf)
@@ -468,6 +529,7 @@ class Fusion:
             self.stats["b_old"] = self.stats.get("b_old", 0) + 1
             return out
         if self.mode == TRACK and self.ekf.n:
+            self.row["pred"] = self.pred_px("B", t)
             zs = [self.zB(u, v) for u, v in cands]
             i, n = self._pick(t, self._hB, self.RB, zs) if zs else (None, math.inf)
             ok = i is not None and n < self.gate
@@ -533,7 +595,7 @@ class Fusion:
                 out.append(("B", f"hint {u:.1f} {v:.1f} {max(fr['tr'], 6.0):.1f}"))
                 out += self._pred_a(t)
             elif best is None and now > until:
-                self.rejected.append((uA, vA, now + self.reject_us))
+                self._reject(uA, vA, now)
                 self._to_acquire(out, "candidate not confirmed by camera B")
         return out
 
@@ -548,7 +610,7 @@ class Fusion:
         t_next = self.last_a_t + period
         if t_next < t_ref:
             t_next += period * math.ceil((t_ref - t_next) / period)
-        st = self.ekf.state_at(t_next - (expo - EXPO_REF) / 2)     # its middle of exposure
+        st = self.ekf.state_at(t_next - expo_shift(expo))          # its middle of exposure
         if st is None:
             return []
         x, Pc = st
@@ -602,7 +664,7 @@ class Fusion:
         if t is None:
             self.stats["a_unmapped"] += 1
             return out
-        ts_a = t + (self.expo_A - EXPO_REF) / 2                # frame timestamp (pred adds the shift again)
+        ts_a = t + expo_shift(self.expo_A)                     # frame timestamp (pred adds the shift again)
         fast = fr["h"] < 800 and fr["cmode"] == 0
         if fast and self.last_a_fast and self.last_a_t is not None and 0 < ts_a - self.last_a_t < 5000:
             self.a_fast += 0.1 * (ts_a - self.last_a_t - self.a_fast)
@@ -637,6 +699,7 @@ class Fusion:
             if self.mode == TRACK:
                 out += self._steer_a(fr, now, ok, None)
         elif self.mode == TRACK and self.ekf.n:
+            self.row["pred"] = self.pred_px("A", t)
             zs = [self.zA(u, v) for u, v in cands]
             i, n = self._pick(t, self._hA, self.RA, zs) if zs else (None, math.inf)
             ok = i is not None and n < self.gate
@@ -657,7 +720,7 @@ class Fusion:
                 out += self._steer_a(fr, now, ok, cands[i] if ok else None)
         elif self.mode == CONFIRM and now > self.cand[3] + 4 * self.b_period:
             # no camera B frame ended it (camera B silent or off this clock): don't wait forever
-            self.rejected.append((self.cand[0], self.cand[1], now + self.reject_us))
+            self._reject(self.cand[0], self.cand[1], now)
             self._to_acquire(out, "candidate not confirmed: no camera B frames")
         elif self.mode == ACQUIRE:
             self.rejected = [r for r in self.rejected if r[2] > now]
@@ -686,7 +749,7 @@ class Fusion:
         camera A has confirmed it, or it is dropped after lost_runs camera A frames."""
         if not (self.mode == TRACK and self.ekf.n >= 3 and self.n_A >= 1 and self.t_a_used is not None):
             return False
-        if self.ekf.t - self.t_a_used > self.a_age + (self.expo_A - EXPO_REF) / 2:
+        if self.ekf.t - self.t_a_used > self.a_age + expo_shift(self.expo_A):
             return False
         x, P = self.ekf.x, self.ekf.P
         k = max(1.0, x[2] / 1000.0)

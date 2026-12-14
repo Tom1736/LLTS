@@ -9,9 +9,11 @@ import json, math, os, sys, time, urllib.request
 import cv2
 import numpy as np
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from calib_capture_lib import PAT, distance, features  # noqa: E402
+
 PI, OUT = sys.argv[1], sys.argv[2]
 TARGET = int(sys.argv[3]) if len(sys.argv) > 3 else 40
-PAT = (9, 6)
 STILL_PX = 1.0                     # max corner motion between frames
 EDGE_X, EDGE_Y = 160, 120          # border band that counts as "at the edge"
 CLOSE = 0.25                       # board scale (sqrt of area share) that counts as "close";
@@ -45,25 +47,6 @@ def post(**s):
         urllib.request.urlopen(req, timeout=2).read()
     except OSError:
         pass
-
-
-def features(c, w, h):
-    g = c.reshape(PAT[1], PAT[0], 2)
-    top, bot = np.linalg.norm(g[0, -1] - g[0, 0]), np.linalg.norm(g[-1, -1] - g[-1, 0])
-    lef, rig = np.linalg.norm(g[-1, 0] - g[0, 0]), np.linalg.norm(g[-1, -1] - g[0, -1])
-    hull = cv2.convexHull(c.reshape(-1, 2))
-    v = g[0, -1] - g[0, 0]
-    return dict(cx=float(c[..., 0].mean() / w), cy=float(c[..., 1].mean() / h),
-                scale=float(math.sqrt(cv2.contourArea(hull) / (w * h))),
-                tx=float((rig - lef) / (rig + lef)), ty=float((bot - top) / (bot + top)),
-                ang=float(math.atan2(v[1], v[0]) % math.pi))
-
-
-def distance(a, b):
-    da = abs(a["ang"] - b["ang"]); da = min(da, math.pi - da)
-    return max(math.hypot(a["cx"] - b["cx"], a["cy"] - b["cy"]) / 0.08,
-               abs(math.log(a["scale"] / b["scale"])) / 0.2,
-               abs(a["tx"] - b["tx"]) / 0.05, abs(a["ty"] - b["ty"]) / 0.05, da / 0.2)
 
 
 saved, prev, grid = [], None, np.zeros((3, 3), int)

@@ -132,10 +132,11 @@ def main():
     G = runs["grid"]
     gi = G.sel("g")
     # ---------------------------------------------------------------- stereo (provisional)
-    say("\n== stereo (provisional: pitch/roll from laser-spot epipolar error, yaw = CAD, borrowed intrinsics)")
     if a.stereo:
+        say(f"\n== stereo from {a.stereo} (laser spots only checked against it)")
         S = st.Stereo.from_json(a.stereo)
     else:
+        say("\n== stereo (provisional: pitch/roll from laser-spot epipolar error, yaw = CAD, borrowed intrinsics)")
         S = st.Stereo()
         e0 = S.epipolar_px(*G.uv[gi].T)
         say(f"  CAD only: epipolar {e0.mean():+.2f} px mean, {e0.std():.2f} px sd")
@@ -356,13 +357,19 @@ def main():
         os.makedirs(dst, exist_ok=True)
         # '/' separators also when the fit runs on Windows: the Pis read these paths
         rel = lambda p: os.path.relpath(p, st.ROOT).replace(os.sep, "/")  # noqa: E731
-        json.dump(dict(pitch_deg=float(np.degrees(S.pitch)), roll_deg=float(np.degrees(S.roll)),
-                       yaw_deg=float(np.degrees(S.yaw)), cal_A=rel(S.cal_A), cal_B=rel(S.cal_B),
-                       note=("PROVISIONAL: pitch/roll from laser-spot epipolar error, yaw "
-                             + (f"from a measured distance of {a.distance:.0f} mm to the wall at camera A's centre"
-                                if a.distance and not a.stereo else "= CAD")
-                             + ", both cameras use the Pi Zero's intrinsics. Replace with steps 0/1 (checkerboard)."),
-                       epipolar_rms_px=rms(e), source=rel(C)), open(f"{dst}/stereo.json", "w"), indent=2)
+        if a.stereo:                     # checkerboard stereo (stereo_solve.py): kept as it is
+            sj = json.load(open(a.stereo))
+            sj["laser_epipolar_rms_px"] = rms(e)
+            sj["laser_check_source"] = rel(C)
+            json.dump(sj, open(f"{dst}/stereo.json", "w"), indent=2)
+        else:
+            json.dump(dict(pitch_deg=float(np.degrees(S.pitch)), roll_deg=float(np.degrees(S.roll)),
+                           yaw_deg=float(np.degrees(S.yaw)), cal_A=rel(S.cal_A), cal_B=rel(S.cal_B),
+                           note=("PROVISIONAL: pitch/roll from laser-spot epipolar error, yaw "
+                                 + (f"from a measured distance of {a.distance:.0f} mm to the wall at camera A's centre"
+                                    if a.distance and not a.stereo else "= CAD")
+                                 + ", both cameras use the Pi Zero's intrinsics. Replace with steps 0/1 (checkerboard)."),
+                           epipolar_rms_px=rms(e), source=rel(C)), open(f"{dst}/stereo.json", "w"), indent=2)
         json.dump(dict(cal7.to_dict(), model="mirror angle [rad] = gain*(V[chan]-offset) + hyst*s[chan]; "
                        "s = +1/-1 = last move of that channel up/down; optical = 2 x mirror",
                        geometry="CAD (llts_head.scad), mirror gap 10.5 mm, frame = camera A",

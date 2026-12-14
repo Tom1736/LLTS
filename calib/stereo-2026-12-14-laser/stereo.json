@@ -1,0 +1,10 @@
+{
+  "pitch_deg": 1.2556507283355802,
+  "roll_deg": 2.153516923865049,
+  "yaw_deg": 1.519255144353337,
+  "cal_A": "calib/zero-2026-11-02/calibration.json",
+  "cal_B": "calib/zero-2026-11-02/calibration.json",
+  "note": "PROVISIONAL: pitch/roll refitted from the 2026-12-14 laser spots with yaw fixed at galvo-2026-12-10b-fast's (from the 2.8 m measured distance); both cameras use the Pi Zero's intrinsics. Replace with the board steps (calibrate_pi.sh, stereo_calibrate.sh).",
+  "epipolar_rms_px": 1.5742373727766874,
+  "source": "recordings/calib-2026-12-14-fast"
+}

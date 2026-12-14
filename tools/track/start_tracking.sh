@@ -15,7 +15,8 @@ STOP4='pkill -INT -f "[f]ollow3d_crop.py"
 for i in 1 2 3 4 5 6 7 8 9 10; do pgrep -f "[f]ollow3d_crop.py" > /dev/null || break; sleep 0.5; done
 pkill -KILL -f "[f]ollow3d_crop.py"; pkill -x aimcam_crop
 for i in 1 2 3 4; do pgrep -x aimcam_crop > /dev/null || break; sleep 0.5; done
-pkill -KILL -x aimcam_crop; true'
+pkill -KILL -x aimcam_crop
+pinctrl set 26 op dl 2> /dev/null || raspi-gpio set 26 op dl 2> /dev/null; true'
 STOP3='pkill -x aimcam_crop
 for i in 1 2 3 4 5 6; do pgrep -x aimcam_crop > /dev/null || break; sleep 0.5; done
 pkill -KILL -x aimcam_crop; true'
@@ -56,4 +57,6 @@ if [ -z "$ok" ]; then
 fi
 
 # tracker on the Pi 4B (runs until Ctrl-C)
+# laser always on for tracking (2026-12-14): GPIO 26 high on the Pi 4B; STOP4 sets it low again at the end
+$PI4 'pinctrl set 26 op dh 2> /dev/null || raspi-gpio set 26 op dh' || echo "could not switch the laser on (GPIO 26)" >&2
 $SSH -t -o HostName=192.168.1.88 pi4 "cd ~/llts && python3 tools/track/follow3d_crop.py $*"

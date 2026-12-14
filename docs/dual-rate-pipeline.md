@@ -73,7 +73,7 @@ The Pi 3B's frames (fastcam) come onto this clock through the shared 10 Hz pulse
 
     t_fastcam = edge_on_Pi4B + since_fastcam + remote_offset_us
 
-`remote_offset_us` is −160 µs (`--remote-offset-us`), the offset between the two Pis measured with `sync_check.py`. The remote Pi is still the Pi 3B, so the value is unchanged by the swap.
+`remote_offset_us` is −100 µs (`--remote-offset-us`), measured optically with `timing_check.py` on 2026-12-14 (before: −160 from `sync_check.py`). Camera A's SLOW frames get 1.9 ms added to the model below (measured the same night; see "Checks and fixes, 2026-12-14").
 
 ## Filter
 - **State:** position, speed and acceleration in 3D (the calibration's camera A frame), white-jerk noise q = 1e10 mm²/s⁵.
@@ -90,6 +90,8 @@ Since 2026-12-10 the laser is switched by GPIO 26 on the Pi 4B (header pin 37, h
 - **Off at once** when that stops: checked on every frame (up to ~1,200 a second), so a lost track, a track that is no longer ready, or coasting past `COAST_US` turns it off within a frame.
 - **On exit** (Ctrl-C, SIGTERM, an error): off first, and the pin goes back to an input. If the tracker is killed outright (SIGKILL), `start_dual.sh` forces the pin low with `pinctrl` (or `raspi-gpio`) whenever it stops the Pi 4B's programs, at start and at the end.
 - The end-of-run summary says how often it was switched on and for how long in all.
+- **`--laser-always-on`, the default since 2026-12-14** (`--laser-switched` for the rules above): on from the start until the program ends, whatever the tracker does (acquisition, the background re-learn, a lost track, `--no-aim`); only the exit turns it off. Needs `--laser-gpio` ≥ 0.
+- **The dot and the background (`-K`, acam and fastcam):** a dot that sits still on the wall used to soak into the running background, and when it moved on, the spot it left was darker than the background there: a round dark "ghost" blob in both cameras at a real 3D point, which acquisition would confirm and track. Simulated (det3, wall 40, dot dwelling 200 frames, then moved): a ghost in all 300 frames after the move. With `-K`, pixels more than 1.5× their background above black (+20) are left out of the running average, and after each learn small blobs (≤ 2·12·S+1 px across, peak ≥ 200) that are that much brighter than the grey opening are cut out of the background: no ghost in the same simulation. On the rig (2026-12-14, galvo at 5/5 V): with the laser on acam cut out one blob (the dot, at 476,324), with it off none. `follow3d_dual.py` passes `-K` to acam when the laser is always on; `start_dual.sh` starts fastcam with `-K`. `start_tracking.sh` (`follow3d_crop.py`) switches the laser on for its whole run too, but `aimcam_crop` has no `-K`.
 
 ## Tests
 - **det3.h is v3.** On 300 recorded 640×400 frames with the same background, det3 and `detect_ref.py` (version 3) give the same 2,149 blobs.
@@ -125,7 +127,7 @@ Since 2026-12-10 the laser is switched by GPIO 26 on the Pi 4B (header pin 37, h
 5. Then with the galvo: `./tools/track/start_dual.sh` runs the zero (acam's spot in SLOW frames at 9.75 ms and gain 64, fastcam's in its sweeping band) and the delay test (on fastcam, timestamps mapped to the Pi 4B). If the zero fails, `--no-zero` uses the last good zero.
 
 **Options worth knowing** (`follow3d_dual.py`, passed through `start_dual.sh`):
-- `--no-aim`, `--calib`, `--laser-gpio` (26; −1 = don't switch), `--aim-us` (2500), `--lost-runs` (5 camera B frames), `--a-lost-ms` (60), `--remote-offset-us` (−160), `--confirm-ms`, `--q`, `--a-px`, `--b-px`, `--no-jump-guard` / `--jump-guard` (the galvo flip-flop guard, below).
+- `--no-aim`, `--calib`, `--laser-gpio` (26; −1 = don't switch), `--laser-always-on`, `--aim-us` (2500), `--lost-runs` (5 camera B frames), `--a-lost-ms` (60), `--remote-offset-us` (−100, measured 2026-12-14), `--confirm-ms`, `--q`, `--a-px`, `--b-px`, `--no-jump-guard` / `--jump-guard` (the galvo flip-flop guard, below).
 - acam options after `--`: `-W` misses to SLOW (2), `-x` SLOW misses to drop (5), `-g` / `-j` gains (248 / 64), `-M` FAST frame-rate cap, `-Y` tallest band (240).
 - fastcam options: append to `fastcam.sh`'s command line on the Pi 3B (`-A`: rewrite the band every frame).
 
@@ -170,6 +172,19 @@ Then, in order, what stopped tracking and what changed:
 - **Stereo depth:** recalibrated with the measured distance (2.8 m): the ball is at 2.62 m with rays meeting within 0.3 mm (with the CAD yaw: 4.4 m).
 
 Run with aiming (45 s, ball still): zero accepted (2.5 mrad median after), delay test D = 0.73 ms, one candidate, confirmed at 2.61 m, no loss, 9488 galvo moves, laser on 43.7 s in all, off and the galvo parked afterwards. During it, fastcam's laser-spot finder reported a spot 32 px left of the ball, in the ball's row; a still check at the same galvo codes (room lights on by then) shows the dot on the ball in both cameras, so that was probably light reflected from the glossy ball onto the dark wall.
+
+## Checks and fixes, 2026-12-14 (night)
+After a run where fast throws were lost after ~0.3 s (93 tracks, `~/runs/follow3d_dual_20261214_225721.csv` on the Pi 4B): 36 of 61 losses were camera B blobs the filter **rejected** (NIS climbing 17 → 300 over a few frames), 25 were frames without a blob, and camera A's blobs were gated out 23 % of the time. The cameras disagreed; these were checked one by one with the laser dot (always on now):
+
+- **Camera A's band rows: correct.** `acam -T h` (new: 3 SLOW frames, then 7 FAST bands of h rows around the dot at offsets 0, ±16, ±32) puts the dot in the band frames within ±0.1 px of its row in the whole frames. Only a dot cut by the band edge is pulled (±2 px); the tracker's band margins keep the object off the edge. Deployment step 3 / open point 2 is done.
+- **Camera B frames dropped "not on this clock": fixed.** 16 % of camera B's frames (43,553) were thrown away: every 100 ms camera B's frames name the new pulse edge ~1–20 ms before camera A's next frame reports it. `ClockMap` now extrapolates an edge it hasn't seen yet from the newest known one by whole pulse periods (hardware PWM, period measured: 99,998.7 µs). Replayed on that run's lines: all those frames are mapped, within ±2 µs of the time they get once the edge is known. Test run after the fix: 0 unmapped.
+- **Timing, measured optically** (`timing_check.py`, new: the galvo moves the dot on a 2 Hz horizontal sine, ±0.6 V on DAC ch1, and each camera's dot column is fitted with a sine; the phase difference is a time difference; 4 runs, camera A bands of 64, 160, 240 rows):
+  - camera B against camera A's FAST frames, with no offset: +120, +140, +72, +42 µs. `--remote-offset-us` is now **−100** (was −160; the −160 was close after all).
+  - **camera A's SLOW frames (9.75 ms) were timed 1.73–2.05 ms too early** by the "middle of exposure" model (`timestamp − (e − 1 ms)/2`). At 5 m/s that is ~10 mm, and SLOW frames are exactly the ones that start a track (candidate, depth anchor) and find it again after FAST misses. `dual_core.expo_shift()` now adds 1.9 ms back to frames exposed longer than 5 ms (`SLOW_FIX_US`); `sim_dual.py` uses the same model.
+- **Per-frame innovation logged:** the CSV has two new columns, `pred_u, pred_v`: where the filter put the object in that camera's pixels before that frame's update (A 1280×800, B 640×400). Blob (`u, v`) minus prediction shows which camera is off, by how much, and whether it grows with speed (timing) or with position in the image (calibration).
+- **Candidates that keep failing:** 301 of 394 candidates in that run were never confirmed, mostly the same spots on camera A's right and top edges (camera A cells u ≥ 1120: 212 failed, 34 confirmed). A geometric test ("can camera B see this ray at all?") doesn't separate them: from 0.3 m out almost every camera A ray crosses camera B's frame. Instead a spot that fails again within a minute is now skipped for 2, 4, … up to 32 s (was always 1 s).
+
+Not done here: the board calibration (needs the tablet), lighting (camera B can't see 40–46 % of its frame at 1 ms), filter tuning (after the calibration).
 
 ## Galvo flip-flop guard (follow3d_crop.py, follow3d_dual.py)
 Seen on the rig: when a person steps into the frame, the aim can jump back and forth between two far-apart blobs from frame to frame. At 400 fps that drives the galvo with a large square wave of up to 200 Hz. That is the one load that can overheat the galvo: sustained large, fast moves heat the coil, and cheap driver boards usually have no power limit. A single big jump is harmless, so the trackers no longer ramp normal moves.

@@ -119,7 +119,7 @@ def main():
     ap.add_argument("--radius-mm", type=float, default=20.0)
     ap.add_argument("--max-gap", type=float, default=60.0, help="ms without a 3D measurement that splits the track")
     ap.add_argument("--outlier-mm", type=float, default=15.0)
-    ap.add_argument("--calib", default="calib/galvo-2026-12-10b-fast")
+    ap.add_argument("--calib", default="calib/galvo-2026-12-14-fast")
     ap.add_argument("--out", default=None)
     a = ap.parse_args()
     S = stereo.Stereo.from_json(os.path.join(ROOT, a.calib, "stereo.json"))

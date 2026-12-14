@@ -775,7 +775,7 @@ def relearn_background(stream, hosts, port, wait_s=0.6):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--peer", type=int, default=5005, help="UDP port for camera A's (Pi 3B) frame lines")
-    ap.add_argument("--calib", default="calib/galvo-2026-12-10b-fast", help="dir with stereo.json and galvo.json, relative to the repo")
+    ap.add_argument("--calib", default="calib/galvo-2026-12-14-fast", help="dir with stereo.json and galvo.json, relative to the repo")
     ap.add_argument("--duration", type=float, default=0, help="s of tracking (0 = until stopped)")
     ap.add_argument("--fps", type=float, default=400, help="frame rate of both cameras (aimcam_crop -f; the Pi 3B's script must match)")
     ap.add_argument("--range", default="0.5,9.5", help="DAC limits, V")

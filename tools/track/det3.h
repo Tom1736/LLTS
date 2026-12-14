@@ -61,6 +61,7 @@ typedef struct {
 typedef struct {
     int W, H, S;
     int ratio, black, nmin, shift, dark_shift;     // nmin at S = 1
+    int bright_out;                                // laser always on: much brighter pixels never enter the background
     float dark_max;
     uint16_t *bg16;                                // running background x 16
     uint8_t *bg, *thr, *thr2, *thr3, *near, *bh, *skip;
@@ -285,6 +286,53 @@ static inline int det3_fill_static(det3_t *d, double *cu, double *cv, int nmax) 
     return filled;
 }
 
+// The laser dot (laser always on) parked in view while the background is learned: small bright blobs
+// out of the learned background. The grey opening (square, half size 12 S px) is the scene without
+// them; a component more than 1.5x the opening above black (det3_update's bright_out rule) whose
+// bounding box fits in 2R+1 px and whose peak is >= D3_BRIGHT is filled (2 S px margin) from the opening. Lamps and long bright
+// edges are wider and stay. Returns the number filled; centres to cu/cv (up to nmax).
+static inline int det3_fill_bright(det3_t *d, double *cu, double *cv, int nmax) {
+    const int W = d->W, H = d->H, S = d->S, R = 12 * S, M = 2 * S, bk = d->black;
+    const size_t n = (size_t)W * H;
+    uint8_t *a = d3_alloc(n), *o = d3_alloc(n), *m = d3_alloc(n);
+    d3_ext(d->bg, a, m, W, H, R, 0);                 // erode
+    d3_ext(a, o, m, W, H, R, 1);                     // then dilate: the opening
+    for (size_t i = 0; i < n; i++) m[i] = 2 * (d->bg[i] - bk) > 3 * (o[i] - bk) + 2 * D3_SIG_MIN;
+    int32_t *L = d->stack;
+    int filled = 0;
+    for (size_t i0 = 0; i0 < n; i0++) {
+        if (m[i0] != 1) continue;
+        int len = 0, head = 0, x0 = W, x1 = -1, y0 = H, y1 = -1, peak = 0;
+        double sx = 0, sy = 0;
+        m[i0] = 2;
+        L[len++] = (int32_t)i0;
+        while (head < len) {
+            int i = L[head++], x = i % W, y = i / W;
+            if (x < x0) x0 = x;
+            if (x > x1) x1 = x;
+            if (y < y0) y0 = y;
+            if (y > y1) y1 = y;
+            if (d->bg[i] > peak) peak = d->bg[i];
+            sx += x; sy += y;
+            const int nb[4] = {x > 0 ? i - 1 : -1, x < W - 1 ? i + 1 : -1, y > 0 ? i - W : -1, y < H - 1 ? i + W : -1};
+            for (int k = 0; k < 4; k++)
+                if (nb[k] >= 0 && m[nb[k]] == 1) { m[nb[k]] = 2; L[len++] = nb[k]; }
+        }
+        // the dot's core is bright (saturated in SLOW); dim small highlights of the scene stay
+        if (peak < D3_BRIGHT || x1 - x0 + 1 > 2 * R + 1 || y1 - y0 + 1 > 2 * R + 1) continue;
+        for (int y = y0 - M < 0 ? 0 : y0 - M; y <= (y1 + M >= H ? H - 1 : y1 + M); y++)
+            for (int x = x0 - M < 0 ? 0 : x0 - M; x <= (x1 + M >= W ? W - 1 : x1 + M); x++) {
+                size_t i = (size_t)y * W + x;
+                if (d->bg[i] > o[i]) d->bg16[i] = (uint16_t)(o[i] << 4);
+            }
+        if (filled < nmax) { cu[filled] = sx / len; cv[filled] = sy / len; }
+        filled++;
+    }
+    free(a); free(o); free(m);
+    if (filled) det3_refresh_all(d);
+    return filled;
+}
+
 // ---------------------------------------------------------------- running background
 // Fold rows [y0, y1) of img into the background, except inside the boxes ex[0..nex).
 static inline void det3_update(det3_t *d, const uint8_t *img, int y0, int y1, const d3box_t *ex, int nex) {
@@ -303,8 +351,13 @@ static inline void det3_update(det3_t *d, const uint8_t *img, int y0, int y1, co
             }
         uint16_t *b = d->bg16 + (size_t)y * W;
         const uint8_t *p = img + (size_t)y * W, *t = d->thr + (size_t)y * W;
+        const int bk16 = d->black << 4, nz16 = (2 * D3_SIG_MIN) << 4;
         for (int x = 0; x < W; x++) {
             if (any && d->skip[x]) continue;
+            // laser always on (bright_out): a pixel more than 1.5x the background above black is the
+            // laser dot (or its halo) and stays out. Learned, it would turn into a dark "ghost" blob
+            // once the dot moves on (dark: < 50 % of the background above black).
+            if (d->bright_out && 2 * ((p[x] << 4) - bk16) > 3 * (b[x] - bk16) + nz16) continue;
             int diff = (p[x] << 4) - b[x];
             b[x] += p[x] < t[x] ? (diff + rd) >> dsh : (diff + rs) >> sh;
         }

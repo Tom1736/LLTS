@@ -31,6 +31,12 @@ ready and the galvo following it (on after 2 aims in a row, so the galvo has rea
 first). Off at once when the track ends, coasts too long or isn't ready, during acquisition and
 the background re-learn, with --no-aim, and on every exit (the pin goes low and back to an input;
 start_dual.sh also forces it low when it stops the Pi 4B's programs).
+--laser-always-on (the default since 2026-12-14; --laser-switched for the rules above): on from the
+start to the exit, whatever the tracker does (acquisition, background re-learn, lost track, --no-aim
+included); only the exit turns it off. Both cameras then run with -K: pixels more than 1.5x their
+background stay out of it and a dot parked in view during the learn is cut out, so the dot never
+becomes part of the background and leaves no dark "ghost" blob when it moves on (start_dual.sh
+starts fastcam with -K).
 
 Laser safety: the beam scans the zero grid and the delay steps at start and then follows the
 object, so keep faces out of the area the galvo can reach.
@@ -77,16 +83,21 @@ NO_FRAME = {"ts": 0, "sst": 1, "su": -1.0, "sv": -1.0}
 class Laser:
     """The laser's switch on a GPIO (gp8403.Marker: direct /dev/gpiomem writes, no sudo, set low before
     it becomes an output). Starts off; close() turns it off and the pin back to an input. pin < 0: no
-    switch (nothing is written; the laser is as wired)."""
+    switch (nothing is written; the laser is as wired). always: on at once and kept on; set() can't
+    turn it off, only close() does."""
 
-    def __init__(self, pin):
+    def __init__(self, pin, always=False):
         self.pin = pin
         self.m = gp8403.make_marker(pin)
         self.on = False
+        self.always = False
         self.n_on, self.s_on, self.t_on = 0, 0.0, None
+        if always:
+            self.set(True)
+            self.always = True
 
     def set(self, on):
-        on = bool(on)
+        on = bool(on) or self.always
         if on == self.on:
             return
         self.m.set(on)
@@ -110,6 +121,8 @@ class Laser:
     def summary(self):
         if self.pin < 0:
             return "not switched (no --laser-gpio)"
+        if self.always:
+            return f"always on (--laser-always-on), {self.s_on:.1f} s"
         return f"switched on {self.n_on} times, {self.s_on:.1f} s on in all"
 
 
@@ -281,7 +294,7 @@ class ZeroView:
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--peer", type=int, default=5005, help="UDP port for camera B's (fastcam on the Pi 3B) frame lines")
-    ap.add_argument("--calib", default="calib/galvo-2026-12-10b-fast", help="dir with stereo.json and galvo.json, relative to the repo")
+    ap.add_argument("--calib", default="calib/galvo-2026-12-14-fast", help="dir with stereo.json and galvo.json, relative to the repo")
     ap.add_argument("--duration", type=float, default=0, help="s of tracking (0 = until stopped)")
     ap.add_argument("--fps", type=float, default=300, help="camera B's frame rate (fastcam.sh -f on the Pi 3B; must match). 300: at 400 the Pi 3B has no headroom (2.5 ms a frame, ~2.1 ms used)")
     ap.add_argument("--a-max-fps", type=float, default=400, help="cap camera A's fast mode (acam -M; 0 = its "
@@ -300,7 +313,7 @@ def main():
     ap.add_argument("--a-lost-ms", type=float, default=60.0, help="ms without an accepted camera A measurement before acquisition")
     ap.add_argument("--init-gap", type=float, default=40.0, help="CONFIRM: largest ray gap, mm (up to 1 m; scaled by depth beyond)")
     ap.add_argument("--confirm-ms", type=float, default=50.0, help="CONFIRM: how long camera B gets to find the candidate")
-    ap.add_argument("--remote-offset-us", type=float, default=-160.0, help="the Pi 3B's frames on this clock: optical offset between the Pis, us (see dual_core.py)")
+    ap.add_argument("--remote-offset-us", type=float, default=-100.0, help="the Pi 3B's frames on this clock: optical offset between the Pis, us (timing_check.py, 2026-12-14: -42..-140; see dual_core.py)")
     ap.add_argument("--lead-ms", type=float, default=None, help="use this D instead of the delay test, ms")
     ap.add_argument("--hold", type=float, default=0.5, help="aim this many aim periods (--aim-us) after the command shows")
     ap.add_argument("--no-predict", action="store_true", help="aim at the filter's latest position, not ahead")
@@ -310,6 +323,12 @@ def main():
     ap.add_argument("--no-aim", action="store_true", help="never move the galvo, laser always off (also skips the zero and the delay test)")
     ap.add_argument("--laser-gpio", type=int, default=LASER_GPIO,
                     help="GPIO that switches the laser (high = on; -1 = no switch, the laser as wired)")
+    ap.add_argument("--laser-always-on", dest="laser_always_on", action="store_true", default=True,
+                    help="(default since 2026-12-14) laser on from the start until exit, not only while tracked "
+                         "(also during acquisition, the background re-learn and with --no-aim); both cameras keep "
+                         "its dot out of their background (acam / fastcam -K)")
+    ap.add_argument("--laser-switched", dest="laser_always_on", action="store_false",
+                    help="the old behaviour: laser on only for the zero, the delay test and while tracked")
     ap.add_argument("--no-zero", action="store_true", help="skip the galvo zero at start, use the calibration's offsets")
     ap.add_argument("--zero-span", type=float, default=1.5, help="zero grid: 5 V +- this, V")
     ap.add_argument("--zero-max-mrad", type=float, default=6.0)
@@ -342,7 +361,10 @@ def main():
 
     for s in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(s, _exit)
-    cam_args = ["-k", str(a.k), "-C", str(a.ctrl_port)] + (["-M", str(a.a_max_fps)] if a.a_max_fps > 0 else []) + a.acam
+    if a.laser_always_on and a.laser_gpio < 0:
+        ap.error("--laser-always-on needs the laser switch (--laser-gpio >= 0); use --laser-switched with --laser-gpio -1")
+    cam_args = (["-k", str(a.k), "-C", str(a.ctrl_port)] + (["-M", str(a.a_max_fps)] if a.a_max_fps > 0 else [])
+                + (["-K"] if a.laser_always_on else []) + a.acam)
     cam = subprocess.Popen([os.path.join(HERE, "acam")] + cam_args, stdout=subprocess.PIPE, bufsize=0)
     if a.no_aim:
         class _Hold:
@@ -354,7 +376,10 @@ def main():
         galvo = _Hold()
     else:
         galvo = TrackGalvo()
-    laser = Laser(a.laser_gpio)              # off from here on (--no-aim: kept off, never on)
+    laser = Laser(a.laser_gpio, always=a.laser_always_on)    # off from here on (--no-aim: kept off), or on for good
+    if a.laser_always_on:
+        print(f"laser ALWAYS ON (GPIO {a.laser_gpio}) until this program ends: keep faces out of the beam area",
+              file=sys.stderr, flush=True)
     sfd = -1
     if a.serial:
         try:
@@ -378,7 +403,7 @@ def main():
     lines_file = open(a.lines, "w") if a.lines else None
     lines = AsyncWriter(lines_file.write) if lines_file else None
     log.write("cam,seq,ts,t_meas_us,mode,n,u,v,nis,used,X,Y,Z,vX,vY,vZ,aimX,aimY,aimZ,lead_ms,dac_x,dac_y,proc_us,lag_us,"
-              "miss,grow,cmode,wx0,wy0,wx1,wy1,y0,h,event\n")
+              "miss,grow,cmode,wx0,wy0,wx1,wy1,y0,h,event,pred_u,pred_v\n")
     t_start = t_print = None
     try:
         to["B"]("sweep")
@@ -509,13 +534,14 @@ def main():
                 kx = F.ekf.x[:3] if F.ekf.n else None
                 kv = F.ekf.x[3:6] if F.ekf.n else None
                 uv = row.get("uv") or (math.nan, math.nan)
+                pu, pv = row.get("pred") or (math.nan, math.nan)   # filter's prediction there, before the update
                 tm = row.get("t")
                 log.write(f"{cam_n},{fr['seq']},{fr['ts']},{'' if tm is None else int(tm)},{F.mode},{row.get('n', 0)},"
                           f"{uv[0]:.2f},{uv[1]:.2f},{row.get('nis', math.nan):.2f},{row.get('used', 0)},{f3(kx)},{f3(kv)},"
                           f"{f3(aimP)},{lead:.2f},{galvo.x:.4f},{galvo.y:.4f},{int((time.perf_counter() - t0) * 1e6)},"
                           f"{'' if tm is None else int(now - tm)},{fr['miss']},{fr['grow']},{fr['cmode']},"
                           f"{fr['wx0']},{fr['wy0']},{fr['wx1']},{fr['wy1']},{fr['y0']},{fr['h']},"
-                          f"\"{row.get('event') or ''}\"\n")
+                          f"\"{row.get('event') or ''}\",{pu:.2f},{pv:.2f}\n")
             if now - t_print > 500_000:
                 t_print = now
                 if F.mode == dc.TRACK and F.ekf.n:

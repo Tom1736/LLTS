@@ -10,7 +10,7 @@ B). Prints the aim error at the moment the galvo command would show, aiming as f
 (every --aim-us on whatever frame comes; t_aim = now + DAC write + D + hold x aim period), and the
 fusion's CPU time per camera line on this machine.
 
-usage: sim_dual.py [--seconds 6] [--seed 1] [--calib calib/galvo-2026-12-10b-fast] [--a-offset-err-us 0]
+usage: sim_dual.py [--seconds 6] [--seed 1] [--calib calib/galvo-2026-12-14-fast] [--a-offset-err-us 0]
                    [--a-fast-us 1251] [--a-miss 0.05] [--a-noise 0.7] [--b-noise 0.3]
 """
 import argparse
@@ -34,7 +34,7 @@ EXPO_A_SLOW = 1224 * LINE_US                # 9.75 ms: the most 100 fps allows (
 A_SLOW = (1254 + 0.95) * LINE_US            # 10.0 ms
 A_SLOW_LAT, A_FAST_LAT = 3000.0, 500.0      # camera A (local) line arrives this long after the frame timestamp
 B_LAT = 2000.0                              # camera B (Pi 3B): processing + the UART
-PI_OFFSET = -160.0                          # the Pi 3B's frames on the Pi 4B's clock (dual_core.ClockMap)
+PI_OFFSET = -100.0                          # the Pi 3B's frames on the Pi 4B's clock (dual_core.ClockMap)
 
 
 def ball(t_us):
@@ -108,7 +108,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--seconds", type=float, default=6.0)
     ap.add_argument("--seed", type=int, default=1)
-    ap.add_argument("--calib", default="calib/galvo-2026-12-10b-fast")
+    ap.add_argument("--calib", default="calib/galvo-2026-12-14-fast")
     ap.add_argument("--a-offset-err-us", type=float, default=0.0, help="error in the A clock offset the fusion assumes")
     ap.add_argument("--aim-us", type=float, default=2500, help="aim at most this often (follow3d_dual --aim-us)")
     ap.add_argument("--hold", type=float, default=0.5, help="aim this many aim periods after the command shows")
@@ -150,7 +150,7 @@ def main():
             ts, seq = tnow, payload
             if ts < end:
                 expo = A.expo()
-                tc = ts - (expo - EXPO_B) / 2          # middle of exposure (dual_core.EXPO_REF convention)
+                tc = ts - dc.expo_shift(expo)          # its time in the fusion's convention (dual_core.expo_shift, measured)
                 vis = not occluded(tc)
                 Pm = np.mean([ball(tc + dt) for dt in np.linspace(-expo / 2, expo / 2, 11)], 0)
                 (u, v), _ = F.project(Pm)

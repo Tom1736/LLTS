@@ -4,7 +4,7 @@ This folder holds every calibration the tracker can load. Each subfolder is one 
 
 ## Which calibration is in use
 
-**`galvo-2026-12-10b-fast`** is the default of the trackers (`follow3d_dual.py`, `follow3d_crop.py`, `follow3d.py`), of `tools/track/sim_dual.py` and of `tools/detect/label.py` (option `--calib`). It replaced `galvo-2026-12-10-fast` the same evening: with the toggleable laser mounted the galvo's zero had moved by ~1 V, and camera B's yaw now comes from a measured distance (the CAD yaw put the wall at ~4.8 m instead of 2.8 m). See [Status 2026-12-10 (second calibration)](#status-2026-12-10-second-calibration).
+**`galvo-2026-12-14-fast`** is the default (since 2026-12-14; before: `galvo-2026-12-10b-fast`) of the trackers (`follow3d_dual.py`, `follow3d_crop.py`, `follow3d.py`), of `tools/track/sim_dual.py` and of `tools/detect/label.py` (option `--calib`). It replaced `galvo-2026-12-10-fast` the same evening: with the toggleable laser mounted the galvo's zero had moved by ~1 V, and camera B's yaw now comes from a measured distance (the CAD yaw put the wall at ~4.8 m instead of 2.8 m). See [Status 2026-12-10 (second calibration)](#status-2026-12-10-second-calibration).
 
 Note: the Pi 4B's own copy of `follow3d_crop.py` has local changes (a jump guard) and was not replaced, so it still defaults to the old calibration there; pass `--calib calib/galvo-2026-12-10b-fast`.
 
@@ -20,7 +20,8 @@ Note: the Pi 4B's own copy of `follow3d_crop.py` has local changes (a jump guard
 
 | Folder | What | Notes |
 |---|---|---|
-| `galvo-2026-12-10b-fast/` | Stereo + galvo, **current default** | Wall at 2.8 m (measured, ±0.2 m), corner and sofa, a ball hanging in front at ~2.6 m. Stereo provisional, but yaw from the measured distance (`--distance 2800`). Toggleable laser (GPIO 26). Data `recordings/calib-2026-12-10b-fast` (not in git); results: [Status 2026-12-10 (second calibration)](#status-2026-12-10-second-calibration) |
+| `galvo-2026-12-14-fast/` | Stereo + galvo, **current default** | Same wall (~2.8 m). Laser campaign complete (all 8 runs), data `recordings/calib-2026-12-14-fast`. Stereo `stereo-2026-12-14-laser/`: pitch/roll refitted from the laser spots (+1.26° / +2.15°) with 12-10b's yaw kept (+1.52°, from the measured 2.8 m; the centre spot then comes out at 2.78 m), epipolar 1.57 px RMS, borrowed intrinsics. Galvo offsets 3.47 / 2.87 V (12-10b: 4.23 / 3.61), held-out miss 8.2 mm RMS (3.1 mrad). First tracker start with it: zero accepted, ray gaps 0.1–2.4 mm, 1.35 mrad after. Replace the stereo with the board steps when done |
+| `galvo-2026-12-10b-fast/` | Stereo + galvo, default until 2026-12-14 | Wall at 2.8 m (measured, ±0.2 m), corner and sofa, a ball hanging in front at ~2.6 m. Stereo provisional, but yaw from the measured distance (`--distance 2800`). Toggleable laser (GPIO 26). Data `recordings/calib-2026-12-10b-fast` (not in git); results: [Status 2026-12-10 (second calibration)](#status-2026-12-10-second-calibration) |
 | `galvo-2026-12-10-fast/` | Stereo + galvo, default for a few hours on 2026-12-10; superseded (old laser, CAD yaw: depths ~1.7x too far) | Wall and corner at ~2.1 m, sofa in front. Stereo provisional as below (pitch/roll from laser spots, the Pi Zero's intrinsics for both). Data `recordings/calib-2026-12-10-fast` (not in git); results: [Status 2026-12-10](#status-2026-12-10) |
 | `galvo-2026-11-30-fast/` | Stereo + galvo, default until 2026-12-10; no longer fits the rig (camera B moved) | White wall at 0.53 m. Stereo provisional: pitch/roll from laser spots, both cameras use the Pi Zero's intrinsics. Report: [calibration-2026-11-30.md](../docs/test-reports/calibration-2026-11-30.md) |
 | `galvo-2026-11-30/` | Stereo + galvo from the slow rig, before the stand was moved | Superseded, kept for comparison |
@@ -39,28 +40,33 @@ To make a new calibration the default, change `--calib`'s default in `tools/trac
 
 **Check that it fits:** at every start the tracker runs a galvo zero and prints `zero: ...` lines. Each spot should show a ray gap of a few mm (`gap 0.9 mm` is typical). `zero FAILED ... median ray gap 47 mm` means the calibration doesn't match the cameras.
 
-## Making a new calibration (about 10 minutes)
+## Making a new calibration (set up 2026-12-14)
 
-Needs: both Pis on, laser on (the toggleable laser: `ssh pi4 'pinctrl set 26 op dh'` before, `... op dl` after) and charged, the head facing a surface both cameras see (a wall, best at the working distance of 2–3 m, with some depth variation such as floor and wall). The laser sweeps about ±20°: **keep people out of the beam.**
+Three data sets, in this order. Steps 1–2 need the tablet checkerboard, step 3 the laser. All commands run from the repo folder on the Mac. Each script stops the trackers' camera programs itself; start the tracker again afterwards (`start_dual.sh` restarts the sync pulse).
 
-1. **Free the sync pin.** The calibration rig uses GPIO18 for its own clock bursts, which the tracker's 10 Hz pulse occupies:
-   ```
-   ssh pi4 'sudo ~/llts/tools/sync/pulse.sh stop'
-   ```
-2. **Run the laser campaign** (about 4 minutes; builds the helper programs on both Pis the first time):
-   ```
-   python3 tools/stereo/campaign.py --deploy --shutter-full 4000
-   ```
-   Data goes to `recordings/calib-<date>-fast/` (not in git). A laser check runs before each part and stops the campaign if a camera's spot is too dim; then raise `--shutter-full` or charge the laser, and rerun the missing parts with `--only holdout,hyst,settle,static,step3,range,grid2`.
-3. **Fit and save:**
-   ```
-   python3 tools/stereo/analyse_campaign.py recordings/calib-<date>-fast --distance <mm> --save galvo-<date>-fast
-   ```
-   `--distance`: the measured distance from camera A (the Pi 3B's camera) to the wall at the middle of its view, in mm. Camera B's yaw is set so the laser spots there are that far away. Without it the yaw is the CAD value, which put the wall ~1.7x too far on 2026-12-10 (the epipolar error barely depends on yaw, and the galvo fit absorbs any depth scale). Good result: epipolar error 1–3 px RMS, held-out aim miss a few mm. The summary is written to `recordings/calib-<date>-fast/summary.txt`.
-4. **Use it:** copy to the Pi 4B and start the tracker with `--calib calib/galvo-<date>-fast` (see above); `start_tracking.sh` restarts the sync pulse.
-5. Add a line for the new folder to the table above and commit `calib/galvo-<date>-fast/`.
+**Once on the Mac:** `python3 -m pip install -r tools/calib/requirements.txt scipy` (OpenCV is missing there as of 2026-12-14).
 
-**Intrinsics (step 0, optional but the largest open error):** with the tablet checkerboard at ≥ 70 cm, `tools/calib/calibrate_pi.sh <pi-ip> <name>` writes `calib/<name>/calibration.json` (guide: [tools/calib/README.md](../tools/calib/README.md)). Note: `analyse_campaign.py` currently always uses `zero-2026-11-02` for both cameras; using per-camera intrinsics needs a small change there (`st.Stereo(cal_A=..., cal_B=...)`).
+**1. Intrinsics, one camera at a time (~10 min each).** Tablet on `http://<pi>:8000/board`, guide for the person holding it: [tools/calib/README.md](../tools/calib/README.md) (≥ 70 cm, corners matter most, until the page says FERTIG, then Ctrl+C).
+```
+tools/calib/calibrate_pi.sh pi3 pi3b-<date>      # stereo camera A (Pi 3B, tracker's camera B / fastcam)
+tools/calib/calibrate_pi.sh pi4 pi4b-<date>      # stereo camera B (Pi 4B, tracker's camera A / acam)
+```
+Good: RMS < 0.3 px, fx within a few % of 952.
+
+**2. Stereo with the board (~5 min).** The board where **both** cameras see all of it, still for a moment per pose; vary distance (0.7–2.5 m), left/right, tilt. ~20 pairs.
+```
+tools/calib/stereo_calibrate.sh pi3b-<date> pi4b-<date> stereo-<date>
+```
+Fits camera B's pitch, yaw and roll with each camera's own intrinsics and the CAD baseline (`stereo_solve.py`), so no wall distance is needed any more. Writes `calib/stereo-<date>/stereo.json`. Good: reprojection RMS < 0.5 px per camera, angle sd < 0.05°. The fitted board square (mm) is a check: measure one square on the tablet; if it differs by more than ~2 %, the baseline isn't the CAD 165 mm.
+
+**3. Laser campaign and galvo fit (~4 min, then a minute of fitting).** Head facing the wall at the working distance (2–3 m). The campaign now stops the sync pulse and the live views and switches the laser on and off itself (GPIO 26 on the Pi 4B). **Keep people out of the beam (about ±20°).**
+```
+python3 tools/stereo/campaign.py --deploy --shutter-full 4000
+python3 tools/stereo/analyse_campaign.py recordings/calib-<date>-fast --stereo calib/stereo-<date>/stereo.json --save galvo-<date>-fast
+```
+With `--stereo` the laser spots only check the board's stereo (the epipolar error should be ~1–2 px) and the galvo is fitted on top; the board's `stereo.json` is copied unchanged. If a run's laser check fails, raise `--shutter-full` or lower it (saturated), and rerun the missing parts with `--only ...` as it prints. Without step 2, `--distance <mm>` (measured from camera A to the wall at its image centre) is the fallback.
+
+**4. Use it.** `rsync -az calib pi4:llts/`, set `--calib`'s default in `tools/track/follow3d_dual.py` (and `follow3d_crop.py`, `tools/detect/label.py`, `tools/track/sim_dual.py`) to `calib/galvo-<date>-fast`, add a row to the table above, commit `calib/galvo-<date>-fast/` and the intrinsics folders. Then `tools/track/start_dual.sh`: the start-up zero should report ray gaps of a few mm.
 
 ## Looking at both cameras
 

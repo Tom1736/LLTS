@@ -33,6 +33,7 @@
 // usage: fastcam [aimcam_crop's options, but -x = misses in a row before the target is dropped (5)]
 //                [-A] [-G grow (2)] [-a shift (7)] [-D dark_shift (11)] [-F refresh_rows (16)]
 //                [-Z: keep still dark blobs in the learned background (no det3_fill_static)]
+//                [-K: laser always on: keep its dot out of the background (det3 bright_out, det3_fill_bright)]
 // build: gcc -O3 -Wall -pthread -o fastcam fastcam.c -lm
 #define _GNU_SOURCE
 #include <errno.h>
@@ -397,8 +398,8 @@ int main(int argc, char **argv) {
     const char *peer = NULL, *tty = NULL, *save_bg = NULL, *wdir = NULL, *rdir = NULL;
     int nsaved = 0, rec_every = 0;                 // 0: 3, or 4 when 3 is a multiple of the flicker phases
     double t_saved = 0;
-    int baud = 3000000, gline = 17, use_sync = 1, ctrl_port = 0, fill_static = 1;
-    while ((o = getopt(argc, argv, "f:e:g:r:m:b:d:c:n:l:Su:t:B:O:k:C:vy:Y:h:p:q:x:Ls:w:R:N:AG:a:D:F:Z")) != -1) switch (o) {
+    int baud = 3000000, gline = 17, use_sync = 1, ctrl_port = 0, fill_static = 1, laser_on = 0;
+    while ((o = getopt(argc, argv, "f:e:g:r:m:b:d:c:n:l:Su:t:B:O:k:C:vy:Y:h:p:q:x:Ls:w:R:N:AG:a:D:F:ZK")) != -1) switch (o) {
         case 'f': fps = atof(optarg); break;
         case 'e': expo = atoi(optarg); break;
         case 'g': gain = atoi(optarg); break;
@@ -411,6 +412,7 @@ int main(int argc, char **argv) {
         case 'l': gline = atoi(optarg); break;
         case 'S': use_sync = 0; break;
         case 'Z': fill_static = 0; break;
+        case 'K': laser_on = 1; break;
         case 'u': peer = optarg; break;
         case 't': tty = optarg; break;
         case 'B': baud = atoi(optarg); break;
@@ -808,6 +810,15 @@ int main(int argc, char **argv) {
                     blind = det3_refresh_all(&D);
                     printf("# background: %d still dark blob(s) taken out of it (-Z: keep them)", nf);
                     for (int k = 0; k < nf && k < 8; k++) printf(" %.0f,%.0f", fu[k], fv[k]);
+                    printf("\n");
+                }
+                if (laser_on) {                    // -K: the laser dot parked in view during the learn: out of it
+                    D.bright_out = 1;                 // from now on the dot stays out of the running background
+                    double fu[8], fv[8];
+                    int nb = det3_fill_bright(&D, fu, fv, 8);
+                    blind = det3_refresh_all(&D);
+                    printf("# background: %d small bright blob(s) (laser dot) taken out of it (-K)", nb);
+                    for (int k = 0; k < nb && k < 8; k++) printf(" %.0f,%.0f", fu[k], fv[k]);
                     printf("\n");
                 }
                 printf("# background learned: %d px (%.1f%%) too dark; updated continuously from now on\n", blind, 100.0 * blind / FS);

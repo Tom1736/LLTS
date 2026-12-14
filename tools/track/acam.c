@@ -71,8 +71,12 @@
 //             [-G grow (2)] [-q jerk_psd px^2/s^5 (4e9)] [-a acq_fps] [-b black (16)] [-r percent (50)]
 //             [-m min_px at 640x400 (12)] [-d dark_max (0.8)] [-k K (5)] [-U slow_update_rows (100)]
 //             [-V fast_update_every (16)] [-A shift (4)] [-D dark_shift (8)] [-F refresh_rows (40)]
-//             [-N learn_frames (25)] [-c spot_contrast (40)] [-n frames] [-l gpio_line (17)] [-S] [-Z]
+//             [-N learn_frames (25)] [-c spot_contrast (40)] [-n frames] [-l gpio_line (17)] [-S] [-Z] [-K]
 //             [-u host:port] [-t tty] [-B baud] [-C port] [-Q n] [-I] [-v] [-P file.raw]
+//   -T h: band test (laser on, galvo still): 3 SLOW frames, then 7 FAST bands of h rows around the spot (offset
+//     0, -16, +16, -32, +32 rows in turn); the spot is found in both, so its row in the band frames (y0 + row) can be
+//     checked against the whole frames (frame line: spot_u spot_v, y0 h)
+//   -K: laser always on: pixels > 1.5x the background stay out of it, small bright blobs out of the learn
 //   -Q n: on stdout only every n-th FAST frame line (the UART and UDP get all of them)
 // build: gcc -O3 -Wall -pthread -o acam acam.c -lm
 #define _GNU_SOURCE
@@ -353,12 +357,12 @@ typedef struct {
 int main(int argc, char **argv) {
     double expo_f_us = 1000, expo_s_us = -1, slow_fps = 100, fast_cap = 0, margin = 20, grow = 2, q = 4e9, acq_fps = -1;
     int gain_f = 248, gain_s = -1, switch_after = 2, lost_runs = 5, hmin = 48, hmax = 240, kmax = 5, minc = 40;
-    int upd_rows = 100, fast_every = 16, ref_rows = 40, nlearn = 25, nmax = 0, gline = 17, use_sync = 1, fill_static = 1;
+    int upd_rows = 100, fast_every = 16, ref_rows = 40, nlearn = 25, nmax = 0, gline = 17, use_sync = 1, fill_static = 1, laser_on = 0, band_test = 0;
     int baud = 3000000, ctrl_port = 0, indep = 0, verbose = 0, qevery = 1, o;
     const char *peer = NULL, *tty = NULL, *replay = NULL;
     det3_init(&D, W, H, S);
     D.black = 16; D.shift = 4; D.dark_shift = 8;
-    while ((o = getopt(argc, argv, "e:g:f:E:j:M:W:x:y:Y:p:G:q:a:b:r:m:d:k:U:V:A:D:F:N:c:n:l:Su:t:B:C:Q:IvP:Z")) != -1) switch (o) {
+    while ((o = getopt(argc, argv, "e:g:f:E:j:M:W:x:y:Y:p:G:q:a:b:r:m:d:k:U:V:A:D:F:N:c:n:l:Su:t:B:C:Q:IvP:ZKT:")) != -1) switch (o) {
         case 'e': expo_f_us = atof(optarg); break;
         case 'g': gain_f = atoi(optarg); break;
         case 'f': slow_fps = atof(optarg); break;
@@ -389,6 +393,8 @@ int main(int argc, char **argv) {
         case 'l': gline = atoi(optarg); break;
         case 'S': use_sync = 0; break;
         case 'Z': fill_static = 0; break;
+        case 'K': laser_on = 1; break;
+        case 'T': band_test = atoi(optarg); break;
         case 'u': peer = optarg; break;
         case 't': tty = optarg; break;
         case 'B': baud = atoi(optarg); break;
@@ -551,6 +557,7 @@ int main(int argc, char **argv) {
 
     // ---- state
     target_t tg = {0};
+    double bt_v = -1;                             // -T: the spot's row in the last SLOW frame
     int learning = 1, learn_n = 0, miss = 0, want_slow = 1, spot_on = 0, n = 0, uy = 0, nfast = 0;
     det3_learn_reset(&D, 1);
     double pred_u = 0, pred_v = 0, pred_hu = 0, pred_hv = 0, pred_t = -1e18, t_last_acq = -1e18;
@@ -736,6 +743,15 @@ int main(int argc, char **argv) {
                         for (int k = 0; k < nf && k < 8; k++) printf(" %.0f,%.0f", fu[k], fv[k]);
                         printf("\n");
                     }
+                    if (laser_on) {                    // -K: the laser dot parked in view during the learn: out of it
+                        D.bright_out = 1;                 // from now on the dot stays out of the running background
+                        double fu[8], fv[8];
+                        int nb = det3_fill_bright(&D, fu, fv, 8);
+                        blind = det3_refresh_all(&D);
+                        printf("# background: %d small bright blob(s) (laser dot) taken out of it (-K)", nb);
+                        for (int k = 0; k < nb && k < 8; k++) printf(" %.0f,%.0f", fu[k], fv[k]);
+                        printf("\n");
+                    }
                     learning = 0;
                     printf("# background from %d frames: %d px (%.1f%%) too dark; then updated continuously\n", learn_n, blind,
                            100.0 * blind / (W * H));
@@ -746,12 +762,18 @@ int main(int argc, char **argv) {
             fflush(stdout);
             goto next;
         }
-        if (flag) goto output;
+        if (flag == 1 || (flag && !band_test)) goto output;
 
         // ---- laser spot (zero, tests): SLOW, whole frame
-        if (spot_on && slow) {
+        if (band_test && !slow) {               // -T: the laser spot in the band, in frame rows
+            ensure_rows(cs.y0, cs.y0 + cs.h);
+            spot_find(img + (size_t)cs.y0 * W, W, cs.h, W, minc, &sp);
+            if (sp.status != SPOT_NONE) { sp.v += sp.v >= 0 ? cs.y0 : 0; sp.py += cs.y0; }
+        }
+        if ((spot_on || band_test) && slow) {
             ensure_rows(0, H);
             spot_find(img, W, H, W, minc, &sp);
+            if (band_test && sp.status == SPOT_OK) bt_v = sp.v;
             if (sp.status == SPOT_OK) { D.spot_x = sp.u; D.spot_y = sp.v; }
             else if (sp.status == SPOT_TOO_BIG) { D.spot_x = sp.px; D.spot_y = sp.py; }
         }
@@ -916,7 +938,16 @@ int main(int argc, char **argv) {
         //      frames a write can land in (the next three)
         {
             sched_t want;
-            if (want_slow || learning || spot_on || !tg.state || tg.t < 0) want = SLOW;
+            if (band_test && !learning) {         // -T h: 3 SLOW, then 7 FAST bands of h rows around the spot
+                static const int offs[5] = {0, -16, 16, -32, 32};
+                int k = (int)(n % 10);
+                if (k < 3 || bt_v < 0) want = SLOW;
+                else {
+                    int y0 = (int)lround(bt_v - band_test / 2.0) + offs[(n / 10) % 5];
+                    y0 = y0 < 0 ? 0 : y0 > H - band_test ? H - band_test : y0;
+                    want = FAST_SET(y0, band_test);
+                }
+            } else if (want_slow || learning || spot_on || !tg.state || tg.t < 0) want = SLOW;
             else {
                 double tt = t, lo = 1e9, hi = -1e9, vel = fabs(tg.kv.x[1]);
                 sched_t pl = FAST_SET(0, hmin);

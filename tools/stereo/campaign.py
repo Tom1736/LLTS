@@ -119,6 +119,22 @@ def main():
     out = a.out if os.path.isabs(a.out) else os.path.join(root, a.out)
     if a.deploy:
         fastrig.deploy()
+    # 2026-12-14: the campaign sets up the Pis itself: live views and trackers off (they hold the
+    # cameras), the 10 Hz pulse off (its GPIO18 carries the rig's clock bursts), laser on (GPIO 26 on
+    # the Pi 4B, high = on); the laser goes off again however the campaign ends
+    import subprocess
+    free = 'pkill -f "[l]ive.py"; pkill rpicam-vid; pkill -f "[f]ollow3d"; for c in acam fastcam aimcam_crop; do pkill -x $c; done; true'
+    subprocess.run(fastrig.PI3 + [free], check=False)
+    subprocess.run(fastrig.PI4 + [free + "; sudo ~/llts/tools/sync/pulse.sh stop > /dev/null; pinctrl set 26 op dh"], check=True)
+    print("laser ON (GPIO 26 on the Pi 4B), sync pulse stopped: keep people out of the beam (about +-20 deg)")
+    try:
+        return run_all(a, out)
+    finally:
+        subprocess.run(fastrig.PI4 + ["pinctrl set 26 op dl"], check=False)
+        print("laser off. The tracker's start script starts the sync pulse again.")
+
+
+def run_all(a, out):
     for name in a.only.split(","):
         make, mode, shutter = RUNS[name]
         shutter = (a.shutter_full if mode == "full" else a.shutter_half) or shutter

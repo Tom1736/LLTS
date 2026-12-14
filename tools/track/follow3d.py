@@ -39,7 +39,7 @@ printed as "miss" (the spot lands on the object's surface or behind it).
 Laser safety: the beam scans the zero grid at start and then follows the object, so keep faces
 out of the area the galvo can reach.
 
-usage: follow3d.py [--peer PORT] [--calib calib/galvo-2026-12-10b-fast] [--duration S]
+usage: follow3d.py [--peer PORT] [--calib calib/galvo-2026-12-14-fast] [--duration S]
                    [--range LO,HI] [--max-step V] [--max-gap MM] [--max-epi PX] [--depth LO,HI] [--k K]
                    [--no-aim] [--no-zero] [--zero-span V] [--zero-max-mrad R] [--zero-required]
                    [--no-bg] [--peer-host IP] [--ctrl-port PORT] [--serial TTY] [--baud B]
@@ -430,7 +430,7 @@ def relearn_background(stream, hosts, port, wait_s=1.0):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--peer", type=int, default=5005, help="UDP port for camera A's (Pi 3B) frame lines")
-    ap.add_argument("--calib", default="calib/galvo-2026-12-10b-fast", help="dir with stereo.json and galvo.json, relative to the repo")
+    ap.add_argument("--calib", default="calib/galvo-2026-12-14-fast", help="dir with stereo.json and galvo.json, relative to the repo")
     ap.add_argument("--duration", type=float, default=0, help="s of tracking (0 = until stopped)")
     ap.add_argument("--range", default="0.5,9.5", help="DAC limits, V")
     ap.add_argument("--max-step", type=float, default=1.0, help="largest DAC change per frame, V")

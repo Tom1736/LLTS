@@ -2,7 +2,7 @@
 # Start the dual-rate tracker (plan.md) from the Mac: camera A (acam: full resolution, band at ~805 fps /
 # whole frames at 100 fps) and the tracker (follow3d_dual.py) on the Pi 4B, camera B (fastcam: 640x400
 # bands at 300 fps) on the Pi 3B. The laser (GPIO 26 on the Pi 4B) is on only for the start-up galvo
-# zero and delay test and while something is tracked. Stop it with Ctrl-C. Keep your face out of the beam area; stay out of
+# zero and delay test and while something is tracked; since 2026-12-14 it is on for the whole run by default (--laser-always-on; --laser-switched for the old rule), and both cameras run with -K so the dot stays out of their background. Stop it with Ctrl-C. Keep your face out of the beam area; stay out of
 # view until "dual-rate tracking". Like start_tracking.sh: every start first stops what is left of an
 # earlier run on both Pis (this pipeline's, its earlier layout's and follow3d_crop's), and both Pis are
 # cleaned up again when this script ends. Builds acam on the Pi 4B (fastcam.sh builds fastcam on the
@@ -53,7 +53,7 @@ $PI4 "$BUILD4" || { echo "building acam on the Pi 4B failed" >&2; exit 1; }
 $PI4 'sudo ~/llts/tools/sync/pulse.sh' > /dev/null || { echo "sync pulse failed" >&2; exit 1; }
 
 # camera B on the Pi 3B; check that it is up before starting the tracker
-$PI3 'nohup ~/llts/tools/track/fastcam.sh 0 > /dev/null 2>&1 < /dev/null &'
+$PI3 'nohup ~/llts/tools/track/fastcam.sh 0 -K > /dev/null 2>&1 < /dev/null &'
 ok=
 for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
     sleep 0.5
