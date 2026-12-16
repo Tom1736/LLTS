@@ -42,7 +42,7 @@ Laser safety: the beam scans the zero grid and the delay steps at start and then
 object, so keep faces out of the area the galvo can reach.
 
 usage: follow3d_dual.py [--fps 300] [--q MM2_S5] [--lost-runs 5] [--a-lost-ms 60] [--lead-ms D | --no-delay-test]
-                        [--aim-us 2500] [--remote-offset-us -160] [follow3d_crop.py's options] [-- acam options]
+                        [--aim-us 2500] [--remote-offset-us 0] [--snap [FILE]] [follow3d_crop.py's options] [-- acam options]
 """
 import argparse
 import collections
@@ -66,12 +66,13 @@ sys.path.insert(0, os.path.join(HERE, "..", "stereo"))
 import numpy as np  # noqa: E402
 import jump_guard  # noqa: E402
 import dual_core as dc  # noqa: E402
-from follow3d_crop import (AsyncWriter, Commander, FastAim, TrackGalvo, delay_test, relearn_background,  # noqa: E402
-                           zero_galvo)
+from follow3d_crop import (ZERO_FRAMES, ZERO_SETTLE_US, ZERO_TIMEOUT_S, AsyncWriter, Commander, FastAim,  # noqa: E402
+                           TrackGalvo, delay_test, full, relearn_background, zero_galvo)
 from galvo_move import read_pos  # noqa: E402
 from uart_check import open_port  # noqa: E402
 import galvo as gmodel  # noqa: E402
 import gp8403  # noqa: E402
+import recal  # noqa: E402
 import stereo  # noqa: E402
 
 COAST_US = 30_000
@@ -276,7 +277,8 @@ class ZeroView:
     def __init__(self, stream):
         self.stream = stream
 
-    def pairs(self):
+    def pairs(self, need_b=True):
+        """need_b=False: also yield acam spot frames that have no fastcam spot yet (p = None)."""
         for cam, fr, now in self.stream.events():
             if cam != "A":
                 if cam is None:
@@ -284,17 +286,156 @@ class ZeroView:
                 continue
             p = self.stream.last_spot["B"]
             t0 = fr["ts"] - (fr["expo"] or 0)
-            if fr["sst"] != 0 or p is None or p["ts"] < t0:
+            if fr["sst"] != 0 or ((p is None or p["ts"] < t0) and need_b):
                 yield None, None, now
                 continue
+            if p is not None and p["ts"] < t0:
+                p = None
             o = dict(fr, su=(fr["su"] - 0.5) / 2, sv=(fr["sv"] - 0.5) / 2, ts=t0)
             yield o, p, now
 
 
+
+def warm_galvo(view, galvo, seconds, lo, hi):
+    """Move the galvo around the square lo..hi V (0.1 V steps) for `seconds`, reading the camera
+    stream all the while (so neither camera's output backs up). Returns the number of moves."""
+    n_side = max(1, int(round((hi - lo) / 0.1)))
+    side = np.linspace(lo, hi, n_side + 1)[:-1]
+    path = ([(x, lo) for x in side] + [(hi, y) for y in side] + [(x, hi) for x in side[::-1] + (hi - lo) / n_side]
+            + [(lo, y) for y in side[::-1] + (hi - lo) / n_side])
+    galvo.move(*path[0])
+    k, t_end = 0, time.monotonic() + seconds
+    for _ in view.pairs():
+        for _ in range(8):
+            k += 1
+            galvo.move(*path[k % len(path)])
+        if time.monotonic() > t_end:
+            break
+    return k
+
+
+def scan_spots(stream, galvo, codes, lo, hi, band_cmd, band_h=160, frames=ZERO_FRAMES):
+    """Step the galvo over codes (each approached from 0.5 V below on both channels) and take the
+    laser spot in both cameras. The galvo stands still while a code is measured, so the two
+    cameras' spot frames are taken independently (no frame pairing: fastcam's frames arrive some
+    ms late, acam's spot frames are short). fastcam only reads a band of rows: for each code its
+    band is put around the row where acam (whole frames) sees the spot (the cameras sit side by
+    side, so the rows nearly agree), and only its frames after that count. Returns (V, Sd, UV,
+    rows): codes seen in both, approach signs (+1, +1), and the median spots (uA, vA, uB, vB) in
+    the calibration's 1280x800 pixels (calibration camera A = fastcam on the Pi 3B, B = acam here)."""
+    ev = stream.events()
+    c0 = codes[0]
+    galvo.move(max(c0[0] - 0.5, 0.0), max(c0[1] - 0.5, 0.0))   # to the first code (the centre) before waiting
+    galvo.move(*c0)
+    t_end = time.monotonic() + 10.0
+    for cam, fr, now in ev:                           # acam's spot frames first
+        if cam == "A" and fr["sst"] == 0:
+            break
+        if time.monotonic() > t_end:
+            return None, None, None, [f"recal: acam doesn't see the laser spot within 10 s at {c0[0]:g}/{c0[1]:g} V "
+                                      f"(is the laser on, on a surface in view?)"]
+    V, UV, rows = [], [], []
+    for vx, vy in codes:
+        vx, vy = min(max(vx, lo), hi), min(max(vy, lo), hi)
+        galvo.move(max(vx - 0.5, 0.0), max(vy - 0.5, 0.0))
+        galvo.move(vx, vy)
+        t_ready = time.monotonic_ns() // 1000 + ZERO_SETTLE_US
+        t_end = time.monotonic() + ZERO_TIMEOUT_S
+        a, b = [], []                                 # fastcam (calibration camera A), acam (calibration B)
+        t_band, last_b = None, None
+        for cam, fr, now in ev:
+            if cam == "A" and fr["sst"] == 0 and fr["ts"] - (fr["expo"] or 0) > t_ready:
+                u, v = (fr["su"] - 0.5) / 2, (fr["sv"] - 0.5) / 2          # 640x400 units, as fastcam's
+                if t_band is None:                    # fastcam's band onto the spot's row
+                    band_cmd(f"band {int(round(v - band_h / 2))} {band_h}")
+                    t_band = time.monotonic_ns() // 1000 + 15_000
+                b.append((u, v))
+            p = stream.last_spot["B"]
+            if t_band is not None and p is not None and p is not last_b and p["ts"] > t_band:
+                last_b = p
+                a.append((p["su"], p["sv"]))
+            if (len(a) >= frames and len(b) >= frames) or time.monotonic() > t_end:
+                break
+        if len(a) < 3 or len(b) < 3:
+            rows.append(f"  code {vx:.2f} {vy:.2f}: spot not seen in both cameras (fastcam {len(a)}, acam {len(b)} frames)")
+            continue
+        mA, mB = np.median(a, 0), np.median(b, 0)
+        V.append((vx, vy))
+        UV.append((full(mA[0]), full(mA[1]), full(mB[0]), full(mB[1])))
+    galvo.move(5.0, 5.0)
+    V = np.array(V, float).reshape(-1, 2)
+    return V, np.ones_like(V), np.array(UV, float).reshape(-1, 4), rows
+
+
+def startup_recal(stream, galvo, laser, to, S, cal, a, lo, hi, cdir):
+    """Start-of-run recalibration (tools/stereo/recal.py). Returns (S, cal) to use, or None for
+    "keep the stored ones". Saves an accepted one to ~/runs/recal_<time>/; when it fails, falls
+    back to the newest accepted one of the last 24 h made from the same --calib."""
+    codes = recal.grid_codes(a.recal_grid, a.recal_span) * max(1, a.recal_passes)
+    glo, ghi = max(5.0 - a.recal_span, lo), min(5.0 + a.recal_span, hi)
+    print(f"recal: galvo warm-up {a.recal_warmup:g} s, then a laser grid of {a.recal_grid}x{a.recal_grid} codes at "
+          f"5 +- {a.recal_span} V (+ the centre twice){f', {a.recal_passes} passes' if a.recal_passes > 1 else ''}; "
+          f"laser on, keep the object out of the beam", file=sys.stderr, flush=True)
+    for _ in range(3):
+        to["A"]("spot 1")
+    laser.set(True)
+    t0 = time.monotonic()
+    try:
+        if a.recal_warmup > 0:
+            n = warm_galvo(ZeroView(stream), galvo, a.recal_warmup, glo, ghi)
+            print(f"recal: warm-up {n} moves in {time.monotonic() - t0:.1f} s", file=sys.stderr, flush=True)
+        t0 = time.monotonic()
+        V, Sd, UV, rows = scan_spots(stream, galvo, codes, lo, hi, to["B"])
+    finally:
+        to["B"]("band auto")
+        laser.set(False)
+        for _ in range(3):
+            to["A"]("spot 0")
+    for r in rows:
+        print(r, file=sys.stderr)
+    if V is None:
+        res = None
+    else:
+        res = recal.recalibrate(V, Sd, UV, S, cal, wall_mm=a.wall_mm, limits=dict(max_turn_deg=a.recal_max_turn))
+        for r in res["rows"]:
+            print(r, file=sys.stderr)
+        print(f"recal: scan {time.monotonic() - t0:.1f} s", file=sys.stderr, flush=True)
+        out = os.path.expanduser(f"~/runs/recal_{datetime.datetime.now():%Y%m%d_%H%M%S}")
+        try:
+            os.makedirs(out, exist_ok=True)
+            np.savetxt(os.path.join(out, "spots.csv"), np.c_[V, Sd, UV], delimiter=",", fmt="%.4f",
+                       header="v0,v1,s0,s1,uA,vA,uB,vB (calibration camera A = Pi 3B, B = Pi 4B; 1280x800 px)")
+            with open(os.path.join(out, "report.txt"), "w") as f:
+                f.write("\n".join(rows + res["rows"]) + "\n")
+            if res["ok"]:
+                base = json.load(open(os.path.join(cdir, "stereo.json")))
+                json.dump(recal.stereo_dict(res["S"], base, f"start-of-run recal of {a.calib}"),
+                          open(os.path.join(out, "stereo.json"), "w"), indent=2)
+                json.dump(dict(res["cal"].to_dict(), source=a.calib, note="start-of-run recal (follow3d_dual.py)",
+                               metrics=res["metrics"]), open(os.path.join(out, "galvo.json"), "w"), indent=2)
+                print(f"recal accepted, saved {out}", file=sys.stderr, flush=True)
+                return res["S"], res["cal"]
+        except OSError as e:
+            print(f"recal: could not save to {out}: {e}", file=sys.stderr)
+            if res["ok"]:
+                return res["S"], res["cal"]
+    for d in sorted(glob.glob(os.path.expanduser("~/runs/recal_*/galvo.json")), reverse=True):
+        try:
+            g = json.load(open(d))
+            if g.get("source") != a.calib or time.time() - os.path.getmtime(d) > 24 * 3600:
+                continue
+            S2 = stereo.Stereo.from_json(os.path.join(os.path.dirname(d), "stereo.json"))
+            print(f"recal FAILED: using the last accepted one, {os.path.dirname(d)}", file=sys.stderr, flush=True)
+            return S2, gmodel.Calibration.from_dict(g)
+        except (OSError, KeyError, ValueError):
+            continue
+    print(f"recal FAILED: using {a.calib} as stored (no accepted recal of the last 24 h)", file=sys.stderr, flush=True)
+    return None
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--peer", type=int, default=5005, help="UDP port for camera B's (fastcam on the Pi 3B) frame lines")
-    ap.add_argument("--calib", default="calib/galvo-2026-12-14-fast", help="dir with stereo.json and galvo.json, relative to the repo")
+    ap.add_argument("--calib", default="calib/galvo-2026-12-15d-fast", help="dir with stereo.json and galvo.json, relative to the repo")
     ap.add_argument("--duration", type=float, default=0, help="s of tracking (0 = until stopped)")
     ap.add_argument("--fps", type=float, default=300, help="camera B's frame rate (fastcam.sh -f on the Pi 3B; must match). 300: at 400 the Pi 3B has no headroom (2.5 ms a frame, ~2.1 ms used)")
     ap.add_argument("--a-max-fps", type=float, default=400, help="cap camera A's fast mode (acam -M; 0 = its "
@@ -309,11 +450,11 @@ def main():
     ap.add_argument("--a-px", type=float, default=1.5, help="filter: camera A blob error, px (1280x800)")
     ap.add_argument("--b-px", type=float, default=1.0, help="filter: camera B blob error, px (640x400)")
     ap.add_argument("--gate", type=float, default=16.0, help="largest normalised innovation (NIS, 2 dof) of a blob the filter takes")
-    ap.add_argument("--lost-runs", type=int, default=5, help="camera B frames in a row without the object before acquisition")
+    ap.add_argument("--lost-runs", type=int, default=20, help="camera B frames in a row without the object before acquisition (20 = 67 ms at 300 fps, like --a-lost-ms; was 5: on 2026-12-15 camera B's band lost the ball for short stretches while camera A had it, and 140 of 149 tracks ended so in a replay, median 38 ms; with 20 tracks held twice as long)")
     ap.add_argument("--a-lost-ms", type=float, default=60.0, help="ms without an accepted camera A measurement before acquisition")
     ap.add_argument("--init-gap", type=float, default=40.0, help="CONFIRM: largest ray gap, mm (up to 1 m; scaled by depth beyond)")
     ap.add_argument("--confirm-ms", type=float, default=50.0, help="CONFIRM: how long camera B gets to find the candidate")
-    ap.add_argument("--remote-offset-us", type=float, default=-100.0, help="the Pi 3B's frames on this clock: optical offset between the Pis, us (timing_check.py, 2026-12-14: -42..-140; see dual_core.py)")
+    ap.add_argument("--remote-offset-us", type=float, default=0.0, help="the Pi 3B's frames on this clock: optical offset between the Pis, us (timing_check.py, 2026-12-15: +5..+18, within noise; see dual_core.py)")
     ap.add_argument("--lead-ms", type=float, default=None, help="use this D instead of the delay test, ms")
     ap.add_argument("--hold", type=float, default=0.5, help="aim this many aim periods (--aim-us) after the command shows")
     ap.add_argument("--no-predict", action="store_true", help="aim at the filter's latest position, not ahead")
@@ -329,10 +470,27 @@ def main():
                          "its dot out of their background (acam / fastcam -K)")
     ap.add_argument("--laser-switched", dest="laser_always_on", action="store_false",
                     help="the old behaviour: laser on only for the zero, the delay test and while tracked")
-    ap.add_argument("--no-zero", action="store_true", help="skip the galvo zero at start, use the calibration's offsets")
+    ap.add_argument("--startup", choices=("recal", "zero", "none"), default="recal",
+                    help="at start: recal (default) = refit camera B's pitch/roll and the galvo's offsets and gains "
+                         "from a laser grid (tools/stereo/recal.py); zero = the old 3x3 galvo-offset zero; none = "
+                         "use --calib as stored")
+    ap.add_argument("--no-zero", action="store_true", help="same as --startup none")
+    ap.add_argument("--recal-grid", type=int, default=7, help="recal: codes per axis")
+    ap.add_argument("--recal-span", type=float, default=3.0, help="recal: grid at 5 V +- this, V")
+    ap.add_argument("--recal-warmup", type=float, default=20.0,
+                    help="recal: s of galvo motion (the grid's outline) before the scan; the horizontal mirror "
+                         "wanders by up to +-20 px in its first ~13 s of motion (campaigns of 2026-12-15/16)")
+    ap.add_argument("--recal-passes", type=int, default=1, help="recal: scan the grid this many times (all are fitted)")
+    ap.add_argument("--recal-max-turn", type=float, default=2.0,
+                    help="recal: reject if camera B's pitch or roll moved more than this against --calib, deg "
+                         "(raise it after a camera was re-seated)")
+    ap.add_argument("--wall-mm", type=float, default=None,
+                    help="recal: tape from the top front edge of the front rail (level) to the wall, mm; sets the "
+                         "stereo yaw (else it is kept from --calib)")
     ap.add_argument("--zero-span", type=float, default=1.5, help="zero grid: 5 V +- this, V")
     ap.add_argument("--zero-max-mrad", type=float, default=6.0)
-    ap.add_argument("--zero-required", action="store_true", help="stop if the zero fails instead of using the old offsets")
+    ap.add_argument("--zero-required", action="store_true",
+                    help="stop if the start-up recal/zero fails instead of using the last good one")
     ap.add_argument("--peer-host", default="192.168.1.94", help="the Pi 3B, for commands")
     ap.add_argument("--ctrl-port", type=int, default=5006, help="command port of acam (here) and fastcam (Pi 3B) (-C)")
     ap.add_argument("--serial", default="/dev/ttyAMA0", help="UART for camera B's lines and its commands; '' = UDP only")
@@ -342,6 +500,10 @@ def main():
     ap.add_argument("--log", default=os.path.expanduser(f"~/runs/follow3d_dual_{stamp}.csv"))
     ap.add_argument("--lines", default=os.path.expanduser(f"~/runs/follow3d_dual_{stamp}_lines.txt"),
                     help="both cameras' frame lines (camera, tab, line); '' = off")
+    ap.add_argument("--snap", nargs="?", const=os.path.expanduser(f"~/runs/follow3d_dual_{stamp}_acam.snap"), default=None,
+                    help="acam -O: save the raw pixels it searches (and its background every 2 s) for snap_view.py; "
+                         "without a file: next to the log")
+    ap.add_argument("--snap-mbps", type=float, default=24.0, help="acam -o: snapshot rate cap, MB/s (the SD card writes ~28)")
     ap.add_argument("acam", nargs="*", help="options passed to this Pi's acam (after --)")
     a = ap.parse_args()
     guard = jump_guard.from_args(a)
@@ -364,7 +526,7 @@ def main():
     if a.laser_always_on and a.laser_gpio < 0:
         ap.error("--laser-always-on needs the laser switch (--laser-gpio >= 0); use --laser-switched with --laser-gpio -1")
     cam_args = (["-k", str(a.k), "-C", str(a.ctrl_port)] + (["-M", str(a.a_max_fps)] if a.a_max_fps > 0 else [])
-                + (["-K"] if a.laser_always_on else []) + a.acam)
+                + (["-K"] if a.laser_always_on else []) + (["-O", a.snap, "-o", str(a.snap_mbps)] if a.snap else []) + a.acam)
     cam = subprocess.Popen([os.path.join(HERE, "acam")] + cam_args, stdout=subprocess.PIPE, bufsize=0)
     if a.no_aim:
         class _Hold:
@@ -399,7 +561,7 @@ def main():
     os.makedirs(os.path.dirname(os.path.abspath(a.log)), exist_ok=True)
     log_file = open(a.log, "w")
     log = AsyncWriter(log_file.write)
-    print(f"log: {a.log}", file=sys.stderr)
+    print(f"log: {a.log}" + (f", acam snapshots: {a.snap}" if a.snap else ""), file=sys.stderr)
     lines_file = open(a.lines, "w") if a.lines else None
     lines = AsyncWriter(lines_file.write) if lines_file else None
     log.write("cam,seq,ts,t_meas_us,mode,n,u,v,nis,used,X,Y,Z,vX,vY,vZ,aimX,aimY,aimZ,lead_ms,dac_x,dac_y,proc_us,lag_us,"
@@ -408,7 +570,16 @@ def main():
     try:
         to["B"]("sweep")
         to["A"]("acq")
-        if not a.no_aim and not a.no_zero:
+        startup = "none" if (a.no_aim or a.no_zero) else a.startup
+        if startup == "recal":
+            res = startup_recal(stream, galvo, laser, to, S, cal, a, lo, hi, cdir)
+            if res is not None:
+                S, cal = res
+                F.set_stereo(S)
+            elif a.zero_required:
+                print("recal failed and --zero-required: stopping", file=sys.stderr)
+                return
+        elif startup == "zero":
             print(f"galvo zero: 3x3 codes at 5 +- {a.zero_span} V; laser on, keep the object out of the beam",
                   file=sys.stderr, flush=True)
             for _ in range(3):

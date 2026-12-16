@@ -22,9 +22,15 @@
 //   its measured brightness (median of (p - black) / (bg - black) on a sparse grid), which also takes
 //   out the lamps' 100 Hz flicker (+-12 % at 1 ms). FAST frames are noisier after the scaling.
 // Settling: which frame a write lands in is known (the band writer's schedule, as fastcam), but
-//   not whether the exposure of the first frame after a switch is the old or the new one: a frame
-//   whose brightness is off by more than SETTLE_DEV from what its settings should give is not
-//   searched (flag 2).
+//   not whether the exposure of the first frame after a switch is the old or the new one. The
+//   frame's measured brightness decides, with the line halfway (in log) between the two settings'
+//   brightness (SLOW is 2.5x FAST, so a factor 1.59): close to its own settings' it is an ordinary
+//   frame; close to the previous frame's settings' it still had those (exposure and gain) and is
+//   searched, timed with the previous exposure (expo_us); neither: not searched (flag 2). Until
+//   2026-12-15 any frame more than 35 % off its own settings was skipped: on that day's run 12 %
+//   of camera A's frames while tracking, mostly the first band after a whole frame, which had the
+//   whole frame's 9.75 ms exposure and gain (brightness 0.99 of SLOW, 10 ms after it), and mid-band
+//   frames that were bright by flicker (0.56 against 0.40).
 // Frame sync: the frames are not phase locked (the period changes with the mode, and steering would
 //   cost an I2C write per frame); the 10 Hz reference pulse only timestamps them: since_us = frame
 //   timestamp - the latest edge before it, edge_rt_us = that edge's realtime, which is what puts
@@ -58,7 +64,8 @@
 //   seq ts_us obj_u obj_v obj_px mode spot_u spot_v spot_status proc_us locked edge_rt_us m e_us
 //   k [u v px]*k  y0 h gain trk tu tv tr flag  miss since_us wx0 wy0 wx1 wy1 grow cmode drops expo_us
 //   (1280x800 px; y0 h = this frame's rows, 0 800 in SLOW; flag 1 = rows of this frame unknown,
-//   2 = settling after a switch, both not searched; m = 0, e_us = 0; expo_us = this frame's exposure).
+//   2 = settling after a switch, both not searched; m = 0, e_us = 0; expo_us = this frame's exposure as
+//   it really was: after an increase the first frame still has the old one, see expo_t).
 //
 // -P file.raw: replay, no camera: 1280x800 8-bit frames back to back (tools/record_ball.sh). Each file
 //   frame is the next sensor frame, in FAST only its band rows are used; timestamps follow the
@@ -71,13 +78,22 @@
 //             [-G grow (2)] [-q jerk_psd px^2/s^5 (4e9)] [-a acq_fps] [-b black (16)] [-r percent (50)]
 //             [-m min_px at 640x400 (12)] [-d dark_max (0.8)] [-k K (5)] [-U slow_update_rows (100)]
 //             [-V fast_update_every (16)] [-A shift (4)] [-D dark_shift (8)] [-F refresh_rows (40)]
+//             [-s spot_exposure_us (1000)] [-i spot_gain (16 = 1x)]
 //             [-N learn_frames (25)] [-c spot_contrast (40)] [-n frames] [-l gpio_line (17)] [-S] [-Z] [-K]
-//             [-u host:port] [-t tty] [-B baud] [-C port] [-Q n] [-I] [-v] [-P file.raw]
+//             [-u host:port] [-t tty] [-B baud] [-C port] [-Q n] [-I] [-v] [-P file.raw] [-O snapshot_file] [-o MB/s (24)]
 //   -T h: band test (laser on, galvo still): 3 SLOW frames, then 7 FAST bands of h rows around the spot (offset
 //     0, -16, +16, -32, +32 rows in turn); the spot is found in both, so its row in the band frames (y0 + row) can be
 //     checked against the whole frames (frame line: spot_u spot_v, y0 h)
+//   -s / -i: "spot 1" (galvo zero / start-of-run recal) takes whole frames at this exposure and gain, not SLOW's:
+//     at SLOW's ~10 ms the laser spot is a saturated blob too big for the spot finder (seen 2026-12-16)
 //   -K: laser always on: pixels > 1.5x the background stay out of it, small bright blobs out of the learn
 //   -Q n: on stdout only every n-th FAST frame line (the UART and UDP get all of them)
+//   -J s: test: at s seconds FAST's exposure and gain go to the sensor without the writer knowing (a
+//     lost write); the brightness check should write them again within a few frames
+//   -O file: snapshots, the raw rows of searched frames with their frame lines, and the background every
+//     2 s, for snap_view.py (see snap_hdr_t). -o: at most this many MB/s of frames (the SD card writes ~28):
+//     bands of ~150 rows at 400 fps are ~77 MB/s, so a band is saved every few frames and a whole SLOW frame
+//     every ~4th; frames over the budget, or while the writer is >192 MB behind, are skipped, never waited for
 // build: gcc -O3 -Wall -pthread -o acam acam.c -lm
 #define _GNU_SOURCE
 #include <errno.h>
@@ -123,7 +139,6 @@
 #define EXPO_OFF 30                // exposure <= VTS - 30 lines
 #define GH_LEAD_US 100.0           // a group-hold launch ending this long before the next frame start lands there
 #define GH_GUARD_US 60.0           // ... and none ends closer than this to that boundary
-#define SETTLE_DEV 0.35            // brightness off by more than this after a switch: not searched
 #define PRED_US 15000.0            // a "pred" is used for this long
 #define I2C_ADDR 0x60
 #define KMAX 8
@@ -348,6 +363,98 @@ static double frame_gain(void) {
     return 1.0;
 }
 
+// ---- -O: snapshots, the raw pixels of the frames searched (before the brightness scaling) with their
+//      frame line, for checking the detection offline (snap_view.py). The main loop copies a frame
+//      into a RAM ring (only if the -o rate budget and the ring allow it: never waits); a writer
+//      thread at normal priority streams the ring to the file. Records, back to back:
+//        snap_hdr_t (32 bytes), line_len bytes of the frame line (with its '\n'), w * h pixels
+//      kind 0: a frame, rows y0 .. y0 + h - 1 of the 1280x800 picture; kind 1: the background (det3's
+//      8-bit bg, whole frame, after each learn and every 2 s; line_len 0).
+typedef struct {
+    char magic[4];                                // "ASN1"
+    uint16_t kind, w, y0, h;
+    uint32_t seq;
+    int64_t ts;                                   // the frame's timestamp, us (as in the frame line)
+    uint32_t line_len, reserved;
+} snap_hdr_t;
+_Static_assert(sizeof(snap_hdr_t) == 32, "snapshot header");
+#define SNAP_RING (192u << 20)                    // bytes: ~7 s of writing at the SD card's ~28 MB/s
+static const char *snap_path;
+static double snap_mbps = 24, snap_tokens, snap_t;
+static uint8_t *snap_ring;
+static size_t snap_w, snap_r, snap_used;
+static int snap_fd = -1, snap_stop, snap_dead;
+static long long snap_written;
+static int st_snap, st_snap_rate, st_snap_full;
+static long long snap_n, snap_rate_n, snap_full_n;
+static pthread_mutex_t snap_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t snap_cv = PTHREAD_COND_INITIALIZER;
+static size_t snap_put(size_t pos, const void *p, size_t n) {
+    const uint8_t *s = p;
+    while (n) {
+        size_t k = SNAP_RING - pos;
+        if (k > n) k = n;
+        memcpy(snap_ring + pos, s, k);
+        pos = (pos + k) % SNAP_RING;
+        s += k;
+        n -= k;
+    }
+    return pos;
+}
+static void snap_add(int kind, uint32_t seq, int64_t ts, int y0, int h, const uint8_t *rows, int bpl, const char *line,
+                     int len) {
+    if (!snap_ring || snap_dead) return;
+    size_t need = sizeof(snap_hdr_t) + (size_t)len + (size_t)W * h;
+    if (kind == 0) {                              // rate budget: -o MB/s, bursts up to 1 s of it
+        double now = now_us();
+        snap_tokens += (now - snap_t) * snap_mbps;    // MB/s x us = bytes
+        snap_t = now;
+        if (snap_tokens > snap_mbps * 1e6) snap_tokens = snap_mbps * 1e6;
+        if (snap_tokens < (double)need) { st_snap_rate++; snap_rate_n++; return; }
+    }
+    pthread_mutex_lock(&snap_mu);
+    size_t freeb = SNAP_RING - snap_used;
+    pthread_mutex_unlock(&snap_mu);
+    if (need > freeb) { st_snap_full++; snap_full_n++; return; }   // the writer is behind: skip, don't wait
+    if (kind == 0) snap_tokens -= need;
+    snap_hdr_t hd = {{'A', 'S', 'N', '1'}, (uint16_t)kind, W, (uint16_t)y0, (uint16_t)h, seq, ts, (uint32_t)len, 0};
+    size_t pos = snap_put(snap_w, &hd, sizeof hd);
+    pos = snap_put(pos, line, len);
+    for (int y = 0; y < h; y++) pos = snap_put(pos, rows + (size_t)y * bpl, W);
+    pthread_mutex_lock(&snap_mu);
+    snap_w = pos;
+    snap_used += need;
+    pthread_cond_signal(&snap_cv);
+    pthread_mutex_unlock(&snap_mu);
+    if (kind == 0) { st_snap++; snap_n++; }
+}
+static void *snap_writer(void *arg) {
+    (void)arg;
+    struct sched_param sp = {.sched_priority = 0};
+    pthread_setschedparam(pthread_self(), SCHED_OTHER, &sp);   // not the main loop's real-time priority
+    pthread_mutex_lock(&snap_mu);
+    for (;;) {
+        while (!snap_used && !snap_stop) pthread_cond_wait(&snap_cv, &snap_mu);
+        if (!snap_used) break;
+        size_t r = snap_r, n = snap_used;
+        if (n > SNAP_RING - r) n = SNAP_RING - r;
+        if (n > (4u << 20)) n = 4u << 20;
+        pthread_mutex_unlock(&snap_mu);
+        ssize_t wr = write(snap_fd, snap_ring + r, n);
+        pthread_mutex_lock(&snap_mu);
+        if (wr <= 0) {
+            perror("snapshot file (snapshots stop)");
+            snap_dead = 1;
+            break;
+        }
+        snap_r = (r + (size_t)wr) % SNAP_RING;
+        snap_used -= (size_t)wr;
+        snap_written += wr;
+    }
+    pthread_mutex_unlock(&snap_mu);
+    return NULL;
+}
+
 typedef struct {
     int state;                                    // 0 none, 1 measured this frame, 2 coasting
     d3kf_t ku, kv;
@@ -355,6 +462,9 @@ typedef struct {
 } target_t;
 
 int main(int argc, char **argv) {
+    double test_stuck = 0;                        // -J s: test the rewrite (see usage)
+    double expo_spot_us = 1000;
+    int gain_spot = 16;
     double expo_f_us = 1000, expo_s_us = -1, slow_fps = 100, fast_cap = 0, margin = 20, grow = 2, q = 4e9, acq_fps = -1;
     int gain_f = 248, gain_s = -1, switch_after = 2, lost_runs = 5, hmin = 48, hmax = 240, kmax = 5, minc = 40;
     int upd_rows = 100, fast_every = 16, ref_rows = 40, nlearn = 25, nmax = 0, gline = 17, use_sync = 1, fill_static = 1, laser_on = 0, band_test = 0;
@@ -362,7 +472,7 @@ int main(int argc, char **argv) {
     const char *peer = NULL, *tty = NULL, *replay = NULL;
     det3_init(&D, W, H, S);
     D.black = 16; D.shift = 4; D.dark_shift = 8;
-    while ((o = getopt(argc, argv, "e:g:f:E:j:M:W:x:y:Y:p:G:q:a:b:r:m:d:k:U:V:A:D:F:N:c:n:l:Su:t:B:C:Q:IvP:ZKT:")) != -1) switch (o) {
+    while ((o = getopt(argc, argv, "e:g:f:E:j:M:W:x:y:Y:p:G:q:a:b:r:m:d:k:U:V:A:D:F:N:c:n:l:Su:t:B:C:Q:IvP:ZKT:O:o:J:s:i:")) != -1) switch (o) {
         case 'e': expo_f_us = atof(optarg); break;
         case 'g': gain_f = atoi(optarg); break;
         case 'f': slow_fps = atof(optarg); break;
@@ -403,6 +513,11 @@ int main(int argc, char **argv) {
         case 'I': indep = 1; break;
         case 'v': verbose = 1; break;
         case 'P': replay = optarg; break;
+        case 'O': snap_path = optarg; break;
+        case 'o': snap_mbps = atof(optarg); break;
+        case 'J': test_stuck = atof(optarg); break;
+        case 's': expo_spot_us = atof(optarg); break;
+        case 'i': gain_spot = atoi(optarg); break;
         default:
             fprintf(stderr, "usage: see the comments at the top of acam.c\n");
             return 1;
@@ -436,6 +551,11 @@ int main(int argc, char **argv) {
         return 1;
     }
     const sched_t SLOW = {0, 0, H, vts_s, expo_s, gain_s};
+    int expo_sp = (int)lround(expo_spot_us / LINE_US);
+    if (expo_sp < 1) expo_sp = 1;
+    if (expo_sp > vts_s - EXPO_OFF) expo_sp = vts_s - EXPO_OFF;
+    if (gain_spot < 16) gain_spot = 16;
+    const sched_t SPOT = {0, 0, H, vts_s, expo_sp, gain_spot};   // "spot 1": whole frames short enough for the laser spot
     double expo_fs = expo_f * LINE_US / 1e6;
 #define FAST_SET(y0_, h_) ((sched_t){0, (y0_), (h_), (h_) + VB_BAND > vts_fmin ? (h_) + VB_BAND : vts_fmin, expo_f, gain_f})
 #define PERIOD_US(s_) (((s_).vts + 0.95) * LINE_US)
@@ -537,6 +657,16 @@ int main(int argc, char **argv) {
                win_y0, win_y0 + H + win_extra - 1, H, win_y0, win_extra - 1);
         if (pthread_create(&wth, NULL, settings_writer, NULL) != 0) die("settings writer thread");
     }
+    pthread_t snth;
+    if (snap_path) {
+        if ((snap_fd = open(snap_path, O_WRONLY | O_CREAT | O_TRUNC, 0644)) < 0) die(snap_path);
+        if (!(snap_ring = malloc(SNAP_RING))) die("snapshot ring");
+        memset(snap_ring, 0, SNAP_RING);          // fault its pages in now, not in the frame loop
+        snap_t = now_us();
+        snap_tokens = snap_mbps * 1e6;
+        if (pthread_create(&snth, NULL, snap_writer, NULL) != 0) die("snapshot writer thread");
+        printf("# snapshots to %s: up to %.0f MB/s of searched frames, the background every 2 s\n", snap_path, snap_mbps);
+    }
     printf("# acam: 1280x800. FAST: band %d..%d rows, exposure %d lines (%.3f ms), gain %d, VTS >= %d (%.0f fps for bands up "
            "to %d rows). SLOW: whole frames at %.2f fps (VTS %d), exposure %d lines (%.2f ms), gain %d (brightness %.3f x FAST)\n",
            hmin, hmax, expo_f, expo_f * LINE_US / 1000, gain_f, vts_fmin, 1e6 / ((vts_fmin + 0.95) * LINE_US),
@@ -566,8 +696,9 @@ int main(int argc, char **argv) {
     char cmdbuf[256];
     int cmdlen = 0;
     int st_f = 0, st_s = 0, st_fdrop = 0, st_sdrop = 0, st_trk = 0, st_acq = 0, st_grow = 0, st_abandon = 0, st_settle = 0;
-    int st_toslow = 0, st_tofast = 0, st_unk = 0, drops_line = 0;
+    int st_toslow = 0, st_tofast = 0, st_unk = 0, st_oldexpo = 0, st_rewrite = 0, bad_run = 0, force_rw = 0, drops_line = 0;
     double st_fproc = 0, st_sproc = 0, st_fmax = 0, st_smax = 0, st_h = 0, t_last_frame = now_us(), t_stat = now_us();
+    double t_begin = now_us();
     double Lns = LINE_US * 1000;                  // line time, ns (learned from frame intervals, as fastcam)
     int64_t rts = (int64_t)now_us(), prev_ts = 0;
     uint32_t prev_seq = 0;
@@ -592,7 +723,13 @@ int main(int argc, char **argv) {
                                    {.fd = cfd_ctrl, .events = POLLIN}, {.fd = tfd, .events = POLLIN}};
             int pr = poll(pf, 4, 1000);
             if (pr < 0 && errno == EINTR) continue;
-            if (pr <= 0 || now_us() - t_last_frame > 500e3) { fprintf(stderr, "# no frame for 0.5 s: stream hung\n"); break; }
+            // hung = no frame waiting and none for 0.5 s; not "0.5 s since the last dequeue" alone, which
+            // a long step of our own (finishing the background learn: ~0.6 s with a still dark blob to
+            // fill, e.g. at -f 75 or slower) triggered with frames waiting (until 2026-12-15)
+            if (pr <= 0 || (!(pf[0].revents & POLLIN) && now_us() - t_last_frame > 500e3)) {
+                fprintf(stderr, "# no frame for 0.5 s: stream hung\n");
+                break;
+            }
             if (gfd >= 0 && (pf[1].revents & POLLIN)) {
                 struct gpio_v2_line_event ev[16];
                 ssize_t r = read(gfd, ev, sizeof ev);
@@ -679,13 +816,31 @@ int main(int argc, char **argv) {
         n++;
         cur_mark++;
 
+        if (test_stuck > 0 && !replay && !learning && t0 - t_begin > test_stuck * 1e6) {
+            // -J: FAST's exposure and gain straight to the sensor, behind the writer's back (as a lost write)
+            uint32_t e = (uint32_t)expo_f << 4;
+            uint8_t be[5] = {0x35, 0x00, (e >> 16) & 0x0f, (e >> 8) & 0xff, e & 0xff}, bg[3] = {0x35, 0x09, (uint8_t)gain_f};
+            pthread_mutex_lock(&smu);
+            wr_raw(be, 5);
+            wr_raw(bg, 3);
+            pthread_mutex_unlock(&smu);
+            printf("# test (-J): FAST exposure and gain written behind the writer's back\n");
+            test_stuck = 0;
+        }
         // ---- this frame's settings, rows and time
         pthread_mutex_lock(&smu);
         sched_trim(seq > 8 ? seq - 8 : 0);
         sched_t cs = settings_for(seq);
+        sched_t ps = settings_for(seq - 1);
         int unknown = is_uncertain(seq);
         pthread_mutex_unlock(&smu);
         int slow = cs.h >= H;
+        // the exposure this frame really had, for its time (expo_us in the frame line): a longer exposure
+        // takes effect one frame late (its start would lie before the write), a shorter one at once.
+        // Measured optically 2026-12-15 (timing_check.py, 3 runs): the first SLOW frame after FAST is
+        // timed like a 1 ms FAST frame (-27..-54 us from FAST), the later ones as their 9.75 ms (within
+        // ~15 us of the middle-of-exposure model)
+        int expo_t = !replay && ps.expo < cs.expo ? ps.expo : cs.expo;
         if (replay) { src = rbuf + (size_t)cs.y0 * W; src_bpl = W; }
         else src = map[cb.index];
         src_y0 = cs.y0; src_y1 = cs.y0 + cs.h;
@@ -705,13 +860,35 @@ int main(int argc, char **argv) {
         double g = 1.0;
         int flag = unknown ? 1 : 0;
         use_lut = 0;
-        if (!learning && !unknown) {
+        if (!learning && !unknown && !(spot_on && cs.expo == expo_sp && cs.gain == gain_spot)) {
+            // (spot frames are skipped: at their short exposure the scene is near the black level)
             // expected: this frame's exposure x gain against SLOW's (the background's); FAST frames are
             // scaled up around the black level, every frame by its measured brightness (flicker)
             double ge = replay ? 1.0 : (double)cs.expo * cs.gain / ((double)expo_s * gain_s);   // replay: as recorded
+            double gp = (double)ps.expo * ps.gain / ((double)expo_s * gain_s);              // ... the previous frame's
+            double half = 0.5 * fabs(log((double)expo_s * gain_s / ((double)expo_f * gain_f)));
             g = frame_gain();
-            if (fabs(g / ge - 1) > SETTLE_DEV) { flag = 2; st_settle++; }
-            else if (fabs(g - 1) > 0.004) {
+            if (fabs(log(g / ge)) <= half) {
+                // its own settings (an exposure increase still counts from the next frame: expo_t above)
+            } else if (!replay && (ps.expo != cs.expo || ps.gain != cs.gain) && fabs(log(g / gp)) <= half) {
+                expo_t = ps.expo;                 // it still had the previous settings: searched, timed with them
+                st_oldexpo++;
+            } else {
+                flag = 2;
+                st_settle++;
+                // the same settings for a while and still the wrong brightness: the sensor didn't take
+                // a write's exposure / gain (seen 2026-12-15: whole frames at the band's 1 ms and gain
+                // 248 for 38 s, every one skipped), and the writer only writes them when they change.
+                // Three such frames in a row: write exposure and gain again.
+                if (ps.expo == cs.expo && ps.gain == cs.gain && ++bad_run >= 3 && !force_rw) {
+                    force_rw = 1;
+                    st_rewrite++;
+                    printf("# %d frames in a row at brightness %.2f (settings: %.2f): exposure and gain written again\n",
+                           bad_run, g, ge);
+                }
+            }
+            if (flag != 2) bad_run = 0;
+            if (flag != 2 && fabs(g - 1) > 0.004) {
                 for (int v = 0; v < 256; v++) {
                     int qv = (int)lround(D.black + (v - D.black) / g);
                     lut[v] = qv < 0 ? 0 : qv > 255 ? 255 : qv;
@@ -753,6 +930,7 @@ int main(int argc, char **argv) {
                         printf("\n");
                     }
                     learning = 0;
+                    if (snap_ring) snap_add(1, seq, ts, 0, H, D.bg, W, "", 0);   // the new background
                     printf("# background from %d frames: %d px (%.1f%%) too dark; then updated continuously\n", learn_n, blind,
                            100.0 * blind / (W * H));
                     printf("# seq ts_us obj_u obj_v obj_px mode spot_u spot_v spot_status proc_us locked edge_rt_us m e_us "
@@ -883,7 +1061,9 @@ int main(int argc, char **argv) {
         //      target's box left out; then a stripe of thresholds
         {
             int y0 = 0, y1 = 0;
-            if (slow) { y0 = uy; y1 = uy + upd_rows > H ? H : uy + upd_rows; uy = y1 >= H ? 0 : y1; }
+            if (slow && spot_on && cs.expo == expo_sp && cs.gain == gain_spot) {
+                // spot frames (1 ms, gain 1x: ~1/80 of SLOW's brightness, not scaled) stay out of the background
+            } else if (slow) { y0 = uy; y1 = uy + upd_rows > H ? H : uy + upd_rows; uy = y1 >= H ? 0 : y1; }
             else if (++nfast % fast_every == 0) { y0 = src_y0; y1 = src_y1; }
             if (y1 > y0) {
                 ensure_rows(y0, y1);
@@ -916,7 +1096,7 @@ int main(int argc, char **argv) {
             len += snprintf(line + len, sizeof line - len, " %d %d %.4f %d %.2f %.2f %.1f %d %d %.0f %d %d %d %d %d %d %d %.0f\n",
                             cs.y0, cs.h, g, tg.state, tg.state ? tg.ku.x[0] : -1.0, tg.state ? tg.kv.x[0] : -1.0,
                             tg.state ? tg.r : 0.0, flag, miss, since_ns < 0 ? -1.0 : since_ns / 1e3, wx0, wy0, wx1, wy1, ngrow,
-                            out_cmode, drops_line, cs.expo * LINE_US);
+                            out_cmode, drops_line, expo_t * LINE_US);
             drops_line = 0;
             if (tfd >= 0 && len > 1 && len < (int)sizeof line - 5) {
                 char tl[sizeof line];
@@ -929,6 +1109,8 @@ int main(int argc, char **argv) {
             if (ufd >= 0) sendto(ufd, line, len, MSG_DONTWAIT, (struct sockaddr *)&paddr, plen);
             if (slow || qevery == 1 || seq % (uint32_t)qevery == 0) fputs(line, stdout);
             fflush(stdout);
+            // after the line has gone out, so the copy doesn't delay it
+            if (snap_ring && len > 0 && len < (int)sizeof line) snap_add(0, seq, ts, cs.y0, cs.h, src, src_bpl, line, len);
             if (slow) { st_s++; st_sproc += proc; if (proc > st_smax) st_smax = proc; }
             else { st_f++; st_fproc += proc; if (proc > st_fmax) st_fmax = proc; st_h += cs.h; }
         }
@@ -947,7 +1129,8 @@ int main(int argc, char **argv) {
                     y0 = y0 < 0 ? 0 : y0 > H - band_test ? H - band_test : y0;
                     want = FAST_SET(y0, band_test);
                 }
-            } else if (want_slow || learning || spot_on || !tg.state || tg.t < 0) want = SLOW;
+            } else if (spot_on && !learning) want = SPOT;
+            else if (want_slow || learning || spot_on || !tg.state || tg.t < 0) want = SLOW;
             else {
                 double tt = t, lo = 1e9, hi = -1e9, vel = fabs(tg.kv.x[1]);
                 sched_t pl = FAST_SET(0, hmin);
@@ -984,7 +1167,9 @@ int main(int argc, char **argv) {
                 bnd[0] = tsv - GH_LEAD_US;
                 for (int i = 1; i <= 5; i++) { tsv += (settings_for(seq + i - 1).vts + 0.95) * Lns / 1000; bnd[i] = tsv - GH_LEAD_US; }
                 sched_t have_s = settings_for(seq + 1);
-                if (!same_set(have_s, want)) {
+                if (force_rw) { written.expo = -1; bad_run = 0; }   // the next write includes exposure and gain
+                if (!same_set(have_s, want) || force_rw) {
+                    force_rw = 0;
                     wq = (wreq_t){.valid = 1, .seq = seq, .s = want};
                     memcpy(wq.bnd, bnd, sizeof bnd);
                     pthread_cond_signal(&scv);
@@ -994,27 +1179,45 @@ int main(int argc, char **argv) {
         }
 
         if (t0 - t_stat >= 2e6) {
+            if (snap_ring && !learning) snap_add(1, seq, ts, 0, H, D.bg, W, "", 0);   // the background, every 2 s
             pthread_mutex_lock(&smu);
             printf("# 2 s: FAST %d frames (%d discarded, band %.0f rows avg, proc %.0f us avg %.0f max), SLOW %d frames (%d "
                    "discarded, proc %.0f us avg %.0f max); object found in %d, to SLOW %d times, back to FAST %d times, "
                    "%d full-frame searches, window grew %d times, %d searches cut short; %d writes (%.0f us avg, k+1 %d, "
-                   "k+2 %d, k+3 %d, later %d, waited %d, dropped %d), %d frames with unknown settings, %d settling\n",
+                   "k+2 %d, k+3 %d, later %d, waited %d, dropped %d), %d frames with unknown settings, %d settling (not searched), "
+                   "%d with the previous exposure (searched), %d exposure / gain rewrites",
                    st_f, st_fdrop, st_f ? st_h / st_f : 0.0, st_f ? st_fproc / st_f : 0.0, st_fmax, st_s, st_sdrop,
                    st_s ? st_sproc / st_s : 0.0, st_smax, st_trk, st_toslow, st_tofast, st_acq, st_grow, st_abandon, st_writes,
                    st_writes ? st_wsum / st_writes : 0.0, st_k[1], st_k[2], st_k[3], st_k[4] + st_k[5], st_wait, st_drop,
-                   st_unk, st_settle);
+                   st_unk, st_settle, st_oldexpo, st_rewrite);
+            if (snap_ring) {                      // same line: follow3d_dual.py keeps the last "# 2 s" line
+                printf("; snapshots: %d frames saved, %d skipped (rate), %d skipped (writer behind), %.0f MB written%s",
+                       st_snap, st_snap_rate, st_snap_full, snap_written / 1e6, snap_dead ? ", STOPPED (write error)" : "");
+                st_snap = st_snap_rate = st_snap_full = 0;
+            }
+            printf("\n");
             st_writes = st_unc = st_wait = st_drop = 0;
             memset(st_k, 0, sizeof st_k);
             st_wsum = 0;
             pthread_mutex_unlock(&smu);
             fflush(stdout);
-            st_f = st_s = st_fdrop = st_sdrop = st_trk = st_acq = st_grow = st_abandon = st_settle = st_toslow = st_tofast = st_unk = 0;
+            st_f = st_s = st_fdrop = st_sdrop = st_trk = st_acq = st_grow = st_abandon = st_settle = st_toslow = st_tofast = st_unk = st_oldexpo = st_rewrite = 0;
             st_fproc = st_sproc = st_fmax = st_smax = st_h = 0;
             t_stat = t0;
         }
         if (!replay && ioctl(fd, VIDIOC_QBUF, &cb) < 0) die("qbuf");
     }
     stop = 1;
+    if (snap_ring) {                              // the writer empties the ring first
+        pthread_mutex_lock(&snap_mu);
+        snap_stop = 1;
+        pthread_cond_signal(&snap_cv);
+        pthread_mutex_unlock(&snap_mu);
+        pthread_join(snth, NULL);
+        close(snap_fd);
+        fprintf(stderr, "# snapshots: %lld frames saved to %s (%.0f MB), %lld skipped for the rate, %lld with the writer behind\n",
+                snap_n, snap_path, snap_written / 1e6, snap_rate_n, snap_full_n);
+    }
     if (!replay) {
         pthread_mutex_lock(&smu);
         pthread_cond_signal(&scv);

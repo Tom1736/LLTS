@@ -1,0 +1,14 @@
+{
+  "point": [
+    -25.08007124173853,
+    -54.51106973962691,
+    591.424375036228
+  ],
+  "normal": [
+    0.05676028253028441,
+    -0.3161002836161175,
+    0.9470263359721801
+  ],
+  "frame": "camera A, mm",
+  "note": "2026-12-15: plane through the laser spots within 300 px of camera A's centre (the edge spots are off by up to ~20 mm with the borrowed intrinsics); the camera rail's top front edge is 568 mm from it, as taped"
+}

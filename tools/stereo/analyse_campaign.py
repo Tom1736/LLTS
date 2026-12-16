@@ -24,6 +24,7 @@ import galvo as gv  # noqa: E402
 import stereo as st  # noqa: E402
 
 OUT = []
+DIM_FRACTION = 0.35   # spots whose peak is below this fraction of the run's median peak are dropped
 
 
 def say(s=""):
@@ -61,6 +62,12 @@ class Run:
         self.S = S
         # size of the last move per channel (for minor-loop effects)
         self.ok = (self.n >= 3) & np.all(np.isfinite(self.uv), 1)
+        # A spot far dimmer than the run's usual one is not the beam's own spot: once the beam leaves a
+        # camera's picture, a faint reflection elsewhere is found instead (2026-12-15, DAC ch0 = 9 V at a
+        # 0.6 m wall: peak 40 against 255, and 80 mm off; it spoilt the whole galvo fit).
+        med = np.nanmedian(np.where(self.ok[:, None], self.peak, np.nan), 0)
+        self.dim = self.ok & np.any(self.peak < DIM_FRACTION * med, 1)
+        self.ok &= ~self.dim
 
     def sel(self, prefix):
         return self.ok & np.array([t.startswith(prefix) for t in self.tag])
@@ -121,7 +128,8 @@ def main():
     say(f"campaign {C}: runs {', '.join(runs)}")
     for n, r in runs.items():
         tgt = ~np.isin(r.tag, ["pre", "away"])
-        say(f"  {n:8s} targets with >=3 frames in both cameras: {int((r.ok & tgt).sum())}/{int(tgt.sum())}")
+        say(f"  {n:8s} targets with >=3 frames in both cameras: {int((r.ok & tgt).sum())}/{int(tgt.sum())}"
+            + (f" ({int((r.dim & tgt).sum())} more dropped as too dim: not the beam's own spot)" if (r.dim & tgt).any() else ""))
         say(f"  {'':8s} {fastrig.summary(r.res).splitlines()[0]}")
         for line in fastrig.summary(r.res).splitlines()[1:]:
             say(f"  {'':8s} {line}")
@@ -167,10 +175,16 @@ def main():
         return P, gap
 
     Pg, gap = tri(G, gi)
-    c0 = Pg.mean(0)
-    nrm = np.linalg.svd(Pg - c0)[2][2]
-    nrm *= np.sign(nrm[2])
-    say(f"  ray gap {gap.mean():.2f} mm mean; wall {abs(c0 @ nrm):.1f} mm from camera A, flatness RMS {((Pg - c0) @ nrm).std():.2f} mm")
+    # wall plane, robust: a few spots that pair wrongly between the cameras land far off it
+    keep = np.ones(len(Pg), bool)
+    for _ in range(5):
+        c0 = np.median(Pg[keep], 0)
+        nrm = np.linalg.svd(Pg[keep] - c0)[2][2]
+        nrm *= np.sign(nrm[2])
+        d = (Pg - c0) @ nrm
+        keep = np.abs(d - np.median(d[keep])) < 4 * 1.4826 * np.median(np.abs(d[keep] - np.median(d[keep]))) + 1.0
+    say(f"  ray gap {np.median(gap):.2f} mm median; wall {abs(c0 @ nrm):.1f} mm from camera A, flatness RMS "
+        f"{d[keep].std():.2f} mm ({int(keep.sum())} of {len(Pg)} spots; the rest are more than 4 MAD off it)")
 
     # ---------------------------------------------------------------- galvo fit (step 2)
     say("\n== galvo, step 2 (fit on 'grid', all four approach directions)")

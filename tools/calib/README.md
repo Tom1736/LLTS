@@ -60,7 +60,8 @@ Unterbrochen? Einfach denselben Befehl noch einmal starten. Die vorhandenen Bild
 | Datei | Läuft auf | Zweck |
 |---|---|---|
 | `live.py` | Pi | Livebild, Schärfewert, Schachbrett-Seite `/board`, Status `/status` |
-| `calibrate_pi.sh` | PC (Git Bash) | ganzer Ablauf in einem Befehl |
+| `calibrate_pi.sh` | PC (Git Bash) | ganzer Ablauf in einem Befehl (eine Kamera, Ende mit Strg+C) |
+| `board_session.py` | PC | **beide Kameras gleichzeitig**: Livebilder starten, beide Aufnahmen parallel, eine Fortschrittsseite für beide auf dem PC (Port 8010), jede Aufnahme endet selbst (≥ 60 Bilder, jedes Feld ≥ 3, Ecken ≥ 6), dann Kalibrierung und Stabilität je Kamera. `python tools/calib/board_session.py` |
 | `calib_capture.py` | PC | automatische Aufnahme (stillstehend und neue Position) |
 | `calib_solve.py` | PC | Kalibrierung, Ausreißer, Bildwinkel, Verzeichnung |
 | `stability.py` | PC | Bootstrap-Stabilität und Abdeckung |

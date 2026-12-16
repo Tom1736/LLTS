@@ -12,14 +12,16 @@ Both send aimcam_crop-style frame lines (parse_dual).
 
 Time: everything is on the Pi 4B's CLOCK_MONOTONIC in us, in the convention of a 1 ms exposure's
   V4L2 timestamp (EXPO_REF; the time base of the galvo delay test). A frame of exposure e is at
-  timestamp - (e - 1 ms) / 2, so all frames compare by their middle of exposure; this assumes the
-  OV9281 ends its global-shutter exposure at a fixed point before the timestamp (to be checked
-  optically, sync_check.py with different exposures). The remote camera's (Pi 3B) frames are put
+  timestamp - (e - 1 ms) / 2, so all frames compare by their middle of exposure: the OV9281 ends its
+  global-shutter exposure at a fixed point before the timestamp (checked optically with
+  timing_check.py on 2026-12-15: 9.75 ms frames within ~15 us of this, bands of 64-240 rows alike,
+  SLOW_FIX_US). e is the exposure the frame really had (acam's expo_us: after an exposure increase
+  the first frame still has the old one). The remote camera's (Pi 3B) frames are put
   on this clock through the shared 10 Hz reference pulse: both cameras print since_us = frame
   timestamp - its reference edge, and the local camera's frames give each edge's time here
-  (ClockMap):  t_remote = edge_local + since_remote + remote_offset_us. remote_offset_us (-160 by
-  default) is the optical offset between the two Pis that sync_check.py measured (the Pi 4B's
-  exposure 160 us after the Pi 3B's at the same label).
+  (ClockMap):  t_remote = edge_local + since_remote + remote_offset_us. remote_offset_us (0 by
+  default) is the optical offset between the two Pis that timing_check.py measured (+5..+18 us,
+  within its noise: both Pis timestamp frames and pulse edges alike).
 
 Filter (EKF): position, speed and acceleration in 3D (the calibration's camera A frame, mm), white-jerk process
   noise q (as follow3d_crop's CA3, now coupled). Each camera's blob is its own measurement, the
@@ -64,7 +66,15 @@ EXPO_REF = 1000.0            # frame times are in the convention of a 1 ms expos
 # SLOW frames (9.75 ms) are 1.73-2.05 ms later than "timestamp - (exposure - 1 ms) / 2" says, for
 # bands of 64-240 rows alike; long-exposure frames get this back. Camera B against camera A's FAST
 # frames: +42..+140 us with no offset, so the remote offset is -100 us (was -160).
-SLOW_FIX_US = 1900.0
+# Re-measured 2026-12-15: both numbers above were artefacts of the test. (1) The first SLOW frame
+# after FAST still has FAST's 1 ms exposure (now reported so by acam's expo_us) and was averaged with
+# the real 9.75 ms ones. (2) timing_check.py moved the galvo from its frame-event loop, so the dot's
+# lag behind the sine depended on camera A's mode and band height (~250-400 us between subsets).
+# With the galvo on its own 0.5 ms clock and camera B's dot path as the reference (3 runs, bands
+# 64/160/240): the later SLOW frames are 4375..4413 us before FAST against the model's 4379; the first
+# SLOW frame -27..-54 us, the first FAST frames after SLOW within +-30 us; camera B +5..+18 us.
+# So no correction: SLOW_FIX_US 0 (kept as the place for one), remote offset 0.
+SLOW_FIX_US = 0.0
 SLOW_EXPO_US = 5000.0        # frames exposed longer than this are SLOW frames
 
 
@@ -115,18 +125,22 @@ class ClockMap:
     An edge the local camera hasn't reported yet (camera B's frames name a new edge ~1-20 ms before
     camera A's next frame does: 16 % of camera B's frames were unmapped on 2026-12-14) is extrapolated
     from the newest known edge by whole pulse periods (the pulse is the Pi 4B's hardware PWM, so its
-    period, measured here from consecutive local edges, is steady to well under a microsecond)."""
+    period, measured here from consecutive local edges, is steady to well under a microsecond).
+    A frame only needs the reference (since_us >= 0 and an edge), not fastcam's phase lock: its since_us
+    is its own timestamp against the edge, right whatever its phase error. (Until 2026-12-15 unlocked
+    frames were dropped: at 400 fps, where fastcam's lock wobbles around its 50 us limit, 21 % of
+    camera B's frames.)"""
 
     PERIOD_US = 100_000.0
 
-    def __init__(self, remote_offset_us=-100.0):
+    def __init__(self, remote_offset_us=0.0):
         self.edges = {}              # local edge realtime (us) -> the edge on this clock (us)
         self.remote_offset_us = remote_offset_us
         self.period = self.PERIOD_US # local clock us per pulse period, refined from the edges
         self.n_extrap = 0
 
     def add_local(self, fr):
-        if fr["locked"] and fr["since"] >= 0 and fr["edge"] > 0:
+        if fr["since"] >= 0 and fr["edge"] > 0:
             mono = fr["ts"] - fr["since"]
             if fr["edge"] not in self.edges and self.edges:
                 e0 = max(self.edges)
@@ -142,7 +156,7 @@ class ClockMap:
 
     def remote_time(self, fr):
         """A remote frame's timestamp on this clock, or None."""
-        if not fr["locked"] or fr["since"] < 0 or fr["edge"] <= 0:
+        if fr["since"] < 0 or fr["edge"] <= 0:
             return None
         best = None
         for e, mono in self.edges.items():
@@ -326,10 +340,11 @@ class Fusion:
     """Mode machine + filter. on_a / on_b take parsed frame lines (B's on this clock already) and
     return commands [(cam, message)]; aim_point gives where to aim."""
 
-    def __init__(self, S, q=1e10, a_px=1.5, b_px=1.0, lost_runs=5, gate_nis=16.0, remote_offset_us=-100.0,
+    def __init__(self, S, q=1e10, a_px=1.5, b_px=1.0, lost_runs=5, gate_nis=16.0, remote_offset_us=0.0,
                  depth=(200.0, 6000.0), init_gap=40.0, confirm_us=50_000, a_slow_us=10_000.0, a_age_us=25_000.0,
                  b_old_us=25_000.0, b_period_us=2_500.0, margin_a=20.0, hint_us=20_000, pred_a_us=4_000, reject_us=1_000_000,
-                 confirm_frames=2, a_lost_us=60_000.0, b_lost_us=60_000.0, acam_cal="B", local="A"):
+                 confirm_frames=2, a_lost_us=60_000.0, b_lost_us=60_000.0, acam_cal="B", local="A",
+                 init_sv=3000.0, init_sa=3e4, reanchor_sv=1500.0, assoc_us=4000.0, assoc_gap=3.0, assoc_mm_per_ms=2.0):
         """acam_cal: the stereo calibration's camera ("A" or "B") that camera A (acam, the switching
         full-resolution camera) is; camera B (fastcam, 640x400 bands) is the other one. local: the
         camera ("A" or "B") on this Pi, whose frames give the clock; the other is remote.
@@ -345,15 +360,18 @@ class Fusion:
         self.t_a_start = None        # TRACK start, for camera A's loss rule
         self.hint_us, self.pred_a_us, self.reject_us, self.confirm_frames = hint_us, pred_a_us, reject_us, confirm_frames
         self.cand_hits = []          # CONFIRM: (t, P) of camera B frames that agreed
-        self.Rt = np.asarray(S.R, float).T                    # calibration B from A: Q = Rt (P - t)
-        self.tvec = np.asarray(S.t, float).reshape(3)
+        # start of a track: speed / acceleration uncertainty (1 sigma, mm/s, mm/s^2), and the speed's
+        # after camera A's first frame re-places the depth (reanchor)
+        self.init_sv, self.init_sa, self.reanchor_sv = init_sv, init_sa, reanchor_sv
+        # camera B follows camera A (2026-12-16): camera A's blob of the object (the one at acam's own
+        # target, else the one the filter used) is the reference; camera B's candidates must lie on its
+        # view ray (gap < assoc_gap + assoc_mm_per_ms per ms between the frames, depth-scaled) if it is
+        # at most assoc_us old. assoc_us = 0: off (the old rule, the filter's prediction alone)
+        self.assoc_us, self.assoc_gap, self.assoc_mm_per_ms = assoc_us, assoc_gap, assoc_mm_per_ms
+        self.a_ref = None            # (t, u, v): camera A's newest blob of the object
         self.acam_cal = acam_cal
-        cal = {"A": (self._h_calA, S.KA, S.dA), "B": (self._h_calB, S.KB, S.dB)}
-        self._hA, self.KA_, self.dA_ = cal[acam_cal]                      # camera A's (acam's) model
-        self._hB, self.KB_, self.dB_ = cal["B" if acam_cal == "A" else "A"]
-        fA, fB = float(self.KA_[1, 1]), float(self.KB_[1, 1])
-        self.RA = np.eye(2) * (a_px / fA) ** 2
-        self.RB = np.eye(2) * (2 * b_px / fB) ** 2          # b_px in 640x400 px
+        self.a_px, self.b_px = a_px, b_px
+        self.set_stereo(S)
         self.mode = ACQUIRE
         self.runs_missed = {"A": 0, "B": 0}
         self.cand = None             # CONFIRM: (uA, vA, t_A, t_until)
@@ -364,6 +382,18 @@ class Fusion:
         self.n_A = self.n_B = 0      # accepted measurements since the filter started
         self.t_a_used = None         # camera A's last accepted measurement (us): the depth's age
         self.t_b_used = None         # camera B's last accepted measurement (us)
+
+    def set_stereo(self, S):
+        """Use stereo calibration S (also after the start-of-run recalibration)."""
+        self.S = S
+        self.Rt = np.asarray(S.R, float).T                    # calibration B from A: Q = Rt (P - t)
+        self.tvec = np.asarray(S.t, float).reshape(3)
+        cal = {"A": (self._h_calA, S.KA, S.dA), "B": (self._h_calB, S.KB, S.dB)}
+        self._hA, self.KA_, self.dA_ = cal[self.acam_cal]                 # camera A's (acam's) model
+        self._hB, self.KB_, self.dB_ = cal["B" if self.acam_cal == "A" else "A"]
+        fA, fB = float(self.KA_[1, 1]), float(self.KB_[1, 1])
+        self.RA = np.eye(2) * (self.a_px / fA) ** 2
+        self.RB = np.eye(2) * (2 * self.b_px / fB) ** 2     # b_px in 640x400 px
         self.expo_A = 9750.0
         self.last_b = None
         self.last_a_t = None         # camera A's last frame timestamp on this clock
@@ -466,6 +496,7 @@ class Fusion:
             self.stats["lost" if self.mode == TRACK else "confirm_fail"] += 1
         self.mode = ACQUIRE
         self.cand = None
+        self.a_ref = None
         self.ekf.n = 0
         self.runs_missed = {"A": 0, "B": 0}
         self.row["event"] = why
@@ -531,10 +562,43 @@ class Fusion:
         if self.mode == TRACK and self.ekf.n:
             self.row["pred"] = self.pred_px("B", t)
             zs = [self.zB(u, v) for u, v in cands]
-            i, n = self._pick(t, self._hB, self.RB, zs) if zs else (None, math.inf)
-            ok = i is not None and n < self.gate
+            ref = self.a_ref if (self.assoc_us > 0 and self.a_ref is not None
+                                 and abs(t - self.a_ref[0]) <= self.assoc_us) else None
+            anchor = None
+            if ref is not None:
+                # only candidates on camera A's view ray of the object count
+                za = self.zA(ref[1], ref[2])
+                lim = self.assoc_gap + self.assoc_mm_per_ms * abs(t - ref[0]) / 1000
+                okc = []
+                for j, z in enumerate(zs):
+                    P, gap = self.triangulate(za, z)
+                    k = max(1.0, P[2] / 1000.0)
+                    if self.depth[0] <= P[2] <= self.depth[1] and gap < lim * k:
+                        okc.append((j, P))
+                i, n = self._pick(t, self._hB, self.RB, [zs[j] for j, _ in okc]) if okc else (None, math.inf)
+                if i is not None:
+                    i, P = okc[i]
+                    if n >= self.gate:
+                        # the filter drifted off the object: re-place it there, if the depth is near the
+                        # filter's (a blob of something else in the same rows gives another depth)
+                        st = self.ekf.state_at(t)
+                        if st is not None and abs(P[2] - st[0][2]) <= 0.25 * st[0][2]:
+                            anchor = P
+                        else:
+                            i, n = None, math.inf
+                elif zs:
+                    self.stats["b_off_ray"] = self.stats.get("b_off_ray", 0) + 1
+            else:
+                i, n = self._pick(t, self._hB, self.RB, zs) if zs else (None, math.inf)
+            ok = i is not None and (n < self.gate or anchor is not None)
             self.row.update(uv=cands[i] if i is not None else None, nis=n)
-            if ok and self.ekf.add(t, self._hB, zs[i], self.RB):
+            if anchor is not None:
+                kk = max(1.0, anchor[2] / 1000.0)
+                ok = self.ekf.reanchor(t, anchor, sp=5.0 * kk, sz=30.0 * kk * kk, sv=self.reanchor_sv)
+                if ok:
+                    self.stats["b_reanchor"] = self.stats.get("b_reanchor", 0) + 1
+                    self.row["event"] = f"re-placed from cameras A + B: {anchor[2]:.0f} mm (NIS {n:.0f})"
+            if ok and (anchor is not None or self.ekf.add(t, self._hB, zs[i], self.RB)):
                 self.row["used"] = 1
                 self.stats["b_used"] += 1
                 self.n_B += 1
@@ -552,7 +616,14 @@ class Fusion:
             # lost in camera B but the filter still knows: show it where
             if not ok and self.mode == TRACK and now - self.last_hint["B"] >= self.hint_us:
                 P, _ = self.ekf.at(t + self.b_period)
-                if self.depth[0] <= P[2] <= self.depth[1]:
+                if ref is not None:
+                    # camera A sees it: search camera B along camera A's view ray, around the filter's depth
+                    z = min(max(P[2], self.depth[0]), self.depth[1])
+                    dz = 150.0 * max(1.0, z / 1000.0) ** 2
+                    seg = self.ray_in_b(ref[1], ref[2], max(self.depth[0], z - dz), min(self.depth[1], z + dz))
+                    self.last_hint["B"] = now
+                    out.append(("B", "line %.1f %.1f %.1f %.1f %.1f" % (*seg, 12.0)))
+                elif self.depth[0] <= P[2] <= self.depth[1]:
                     _, (u, v) = self.project(P)
                     self.last_hint["B"] = now
                     out.append(("B", f"hint {u:.1f} {v:.1f} 12.0"))
@@ -580,7 +651,7 @@ class Fusion:
                 # sideways the two rays pin it down; the depth comes from frames up to confirm_us
                 # apart, so start it loose (a loose sideways start let random camera A blobs in)
                 k = max(1.0, P[2] / 1000.0)
-                self.ekf.reset(t, P, sp=5.0 * k, sz=60.0 * k * k)
+                self.ekf.reset(t, P, sp=5.0 * k, sz=60.0 * k * k, sv=self.init_sv, sa=self.init_sa)
                 self.ekf.add(t, self._hB, self.zB(u, v), self.RB)
                 self.mode = TRACK
                 self.runs_missed = {"A": 0, "B": 0}
@@ -689,7 +760,7 @@ class Fusion:
                 if best is not None:
                     P, gap, uv = best
                     k = max(1.0, P[2] / 1000.0)
-                    ok = self.ekf.reanchor(t, P, sp=5.0 * k, sz=30.0 * k * k)
+                    ok = self.ekf.reanchor(t, P, sp=5.0 * k, sz=30.0 * k * k, sv=self.reanchor_sv)
                     if ok:
                         self.n_A = 1
                         self.t_a_used = t
@@ -735,6 +806,18 @@ class Fusion:
                     seg = self.ray_in_b(uA, vA)
                     self.row.update(event=f"candidate at {uA:.0f} {vA:.0f} in camera A", uv=(uA, vA))
                     out.append(("B", "line %.1f %.1f %.1f %.1f %.1f" % (*seg, 10 + max(fr["tr"], 6.0) / 2)))
+        if self.mode == TRACK and cands:
+            # camera A's blob of the object, the reference for camera B's candidates: the one the filter
+            # used, else the one at acam's own target (acam follows the object itself in its bands; when
+            # the filter drifted off, that is still the object)
+            ref = self.row["uv"] if self.row.get("used") and self.row.get("uv") is not None else None
+            if ref is None and fr["trk"] == 1:
+                dd = [math.hypot(u - fr["tu"], v - fr["tv"]) for u, v in cands]
+                j = int(np.argmin(dd))
+                if dd[j] <= max(12.0, 2 * max(fr["tr"], 8.0)):
+                    ref = cands[j]
+            if ref is not None:
+                self.a_ref = (t, float(ref[0]), float(ref[1]))
         if self.mode == TRACK and self.t_b_used is not None and t - self.t_b_used > self.b_lost:
             # camera B silent (stopped, or its lines lost): camera A alone doesn't hold the depth
             self._to_acquire(out, f"lost: no camera B measurement for {self.b_lost / 1000:.0f} ms")

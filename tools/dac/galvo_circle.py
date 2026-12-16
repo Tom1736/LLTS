@@ -41,6 +41,7 @@ class Keys:
     """Non-blocking single keys from a terminal; does nothing without one."""
     def __init__(self):
         self.on = sys.stdin.isatty()
+        self.pending = ""                       # start of an escape sequence split over reads
         if self.on:
             import termios
             import tty
@@ -49,19 +50,45 @@ class Keys:
             self.saved = termios.tcgetattr(self.fd)
             tty.setcbreak(self.fd)
 
+    ARROWS = {"A": "up", "B": "down", "C": "right", "D": "left"}
+
     def read(self):
-        if not self.on or not select.select([self.fd], [], [], 0)[0]:
+        """Keys typed since the last call. An arrow key is an escape sequence (ESC [ A, or
+        ESC O A in application-cursor mode) that can arrive split over two reads, e.g. over
+        ssh: an unfinished sequence is kept for the next call, never read as plain keys.
+        (It used to be, and the stray "[" was taken as "smaller", so Up/Down over ssh
+        sometimes shrank the drawing by 5 %.) Other escape sequences are dropped whole."""
+        if not self.on:
             return []
-        data = os.read(self.fd, 64).decode(errors="ignore")
-        keys, i = [], 0
-        while i < len(data):
-            if data[i] == "\x1b" and data[i + 1:i + 2] == "[" and i + 2 < len(data):
-                keys.append({"A": "up", "B": "down", "C": "right", "D": "left"}.get(data[i + 2], ""))
-                i += 3
-            else:
+        if select.select([self.fd], [], [], 0)[0]:
+            self.pending += os.read(self.fd, 64).decode(errors="ignore")
+        data, self.pending = self.pending, ""
+        keys, i, n = [], 0, len(data)
+        while i < n:
+            if data[i] != "\x1b":
                 keys.append(data[i])
                 i += 1
-        return keys
+                continue
+            if i + 1 >= n or (data[i + 1] in "[O" and i + 2 >= n):
+                self.pending = data[i:]            # unfinished: wait for the rest
+                break
+            if data[i + 1] == "O":                 # ESC O x: one final character
+                keys.append(self.ARROWS.get(data[i + 2], ""))
+                i += 3
+            elif data[i + 1] == "[":               # ESC [ params final (final is @..~)
+                j = i + 2
+                while j < n and not "@" <= data[j] <= "~":
+                    j += 1
+                if j >= n:
+                    self.pending = data[i:]
+                    break
+                keys.append(self.ARROWS.get(data[j], "") if j == i + 2 else "")
+                i = j + 1
+            else:                                  # lone ESC followed by a normal key
+                i += 1
+        if len(self.pending) > 16:                 # never hold on to garbage
+            self.pending = ""
+        return [k for k in keys if k]
 
     def close(self):
         if self.on:

@@ -3,7 +3,9 @@
 // Pi 4B, commands from both); camera A is acam.c on the Pi 4B under follow3d_dual.py. A copy of
 // aimcam_crop.c (which stays as it is for follow3d_crop.py) with these changes:
 //
-// Band (crop): as aimcam_crop, 640x400 skipping mode, a band of rows at 400 fps (-f), moved with
+// Band (crop): as aimcam_crop, 640x400 skipping mode, a band of rows at 300 fps (-f; 400 until
+//   2026-12-15, but on the Pi 3B a frame takes ~2.5 ms to process, the whole 400 fps period: frames
+//   are lost, band writes land late and the phase lock swings +-60 us around its 50 us limit), moved with
 //   the camera's own constant-acceleration filter, written under group hold by the writer thread.
 //   The band is recomputed after every frame; by default it is only rewritten when the target
 //   would leave it ("when necessary"); -A rewrites it centred on the prediction every frame
@@ -390,7 +392,7 @@ static void *rec_writer(void *arg) {
 
 // ---------------------------------------------------------------- main
 int main(int argc, char **argv) {
-    double fps = 400, sync_off_us = 0, margin = 10, grow = 2;
+    double fps = 300, sync_off_us = 0, margin = 10, grow = 2;
     int lost_runs = 5, always = 0, ref_rows = 16;
     det3_init(&D, W, H, 1);
     D.shift = 7; D.dark_shift = 11;
@@ -599,7 +601,9 @@ int main(int argc, char **argv) {
                                {.fd = cfd_ctrl, .events = POLLIN}, {.fd = tfd, .events = POLLIN}};
         int pr = poll(pf, 4, 1000);
         if (pr < 0 && errno == EINTR) continue;
-        if (pr <= 0 || now_us() - t_last_frame > 500e3) {   // the sync pulse's edges also wake poll
+        // the sync pulse's edges also wake poll; hung = no frame waiting and none for 0.5 s (not 0.5 s
+        // since the last dequeue alone: a long step of our own, e.g. the background learn, isn't a hang)
+        if (pr <= 0 || (!(pf[0].revents & POLLIN) && now_us() - t_last_frame > 500e3)) {
             fprintf(stderr, "# no frame for 0.5 s: stream hung; last band writes:\n");
             wlog_dump();
             break;

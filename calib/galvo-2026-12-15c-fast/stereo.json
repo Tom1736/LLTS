@@ -1,0 +1,12 @@
+{
+  "pitch_deg": 3.326237249046226,
+  "roll_deg": 2.0992079860783077,
+  "yaw_deg": 1.3041760314545363,
+  "cal_A": "calib/zero-2026-11-02/calibration.json",
+  "cal_B": "calib/zero-2026-11-02/calibration.json",
+  "note": "PROVISIONAL, 2026-12-15 evening: yaw from the tape: 568 mm from the top front edge of the front rail (under camera A, CAD (-82.5, 31, 10)) to the wall, level, taken perpendicular to the wall plane of the laser spots within 300 px of camera A's centre; pitch/roll fitted to 700 laser-spot pairs of recordings/calib-2026-12-15-fast, 4,300 dot pairs of timing_check.py and 430 ball pairs of two follow3d_dual runs of the same day. +-10 mm of tape = +-0.25 deg of yaw. Both cameras still use the Pi Zero's intrinsics; replace with the board steps.",
+  "epipolar_rms_px": null,
+  "source": "recordings/calib-2026-12-15-fast + recordings/track_20261215_211135 + recordings/track_20261215_202713",
+  "laser_epipolar_rms_px": 13.495017901820837,
+  "laser_check_source": "recordings/calib-2026-12-15-fast"
+}

@@ -1,0 +1,13 @@
+{
+  "pitch_deg": 1.5875978801408315,
+  "roll_deg": 1.76628151908331,
+  "yaw_deg": -0.43501133359251093,
+  "cal_A": "calib/pi3b-2026-12-15/calibration.json",
+  "cal_B": "calib/pi4b-2026-12-15/calibration.json",
+  "note": "2026-12-15 night: lenses from the tablet board (calib/pi3b-2026-12-15 for camera A, calib/pi4b-2026-12-15 for camera B); yaw from the tape: 568 mm from the top front edge of the front rail (under camera A, CAD (-82.5, 31, 10)) to the wall, level, perpendicular to the plane of all laser spots of recordings/calib-2026-12-15-fast; pitch/roll fitted to those spot pairs, timing_check.py dot pairs and follow3d_dual ball pairs of the same day. +-10 mm of tape = about -+0.25 deg of yaw.",
+  "epipolar_rms_px": null,
+  "source": "recordings/calib-2026-12-15-fast + recordings/track_20261215_211135 + recordings/track_20261215_202713",
+  "laser_epipolar_rms_px": null,
+  "laser_check_source": "recordings/calib-2026-12-14-fast",
+  "epipolar_median_px": 0.45945442517513396
+}

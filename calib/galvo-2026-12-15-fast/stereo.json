@@ -1,0 +1,12 @@
+{
+  "pitch_deg": 3.3309839600212885,
+  "roll_deg": 2.0205097369341525,
+  "yaw_deg": 1.519255144353337,
+  "cal_A": "calib/zero-2026-11-02/calibration.json",
+  "cal_B": "calib/zero-2026-11-02/calibration.json",
+  "note": "PROVISIONAL: galvo-2026-12-14-fast's stereo with pitch/roll refitted 2026-12-15 from that day's data (4,300 laser-dot pairs of timing_check.py and 430 ball pairs of two follow3d_dual runs; the cameras' rays missed each other by 18-21 mm, a constant ~38 px vertical offset: a camera has tilted ~2 deg since 12-14). Yaw kept, so depth is as uncertain as before; both cameras use the Pi Zero's intrinsics. Replace with the board steps.",
+  "epipolar_rms_px": null,
+  "source": "recordings/track_20261215_211135, recordings/track_20261215_202713, timing_check.py --save runs of 2026-12-15",
+  "laser_epipolar_rms_px": null,
+  "laser_check_source": "recordings/calib-2026-12-14-fast"
+}

@@ -4,7 +4,13 @@
 // 1. Any resolution: S = 1 at 640x400, 2 at 1280x800. Radii scale with S, pixel counts with S^2,
 //    so a blob means the same physical size in both modes.
 // 2. A search window: det3_detect() looks only inside [x0, x1) x [y0, y1). A blob that touches a
-//    window edge which isn't the frame edge is flagged cut (it may continue outside the window).
+//    window edge which isn't the frame edge is flagged cut (it may continue outside the window),
+//    unless it touches each such edge along at most cut_thin * S px (D3_CUT_THIN): a thin thing
+//    leaving the window (the string of a hanging ball, its shadow) doesn't cut the blob it hangs
+//    on. Measured on acam's snapshots of 2026-12-15 (recordings/track_20261215_211135): of the ball
+//    blobs flagged cut while tracking, 25 of 63 touched the edge along 3-11 px (string), the
+//    others along 15-142 px (the ball itself over the edge); a ball over an edge by one row already
+//    touches it along ~2 sqrt(2 r) px (13 px at r = 20).
 // 3. The background keeps learning. After the first learn (det3_learn_*), det3_update() folds
 //    every frame's rows into a running average (bg16 = background x 16):
 //        bg += (frame - bg) / 2^shift          where the pixel is not darker than its threshold
@@ -49,6 +55,7 @@
 #define D3_CORE_NMIN 8
 #define D3_NDET 256
 #define D3_MAXPH 8
+#define D3_CUT_THIN 6                              // px at S = 1: edge contact a blob may have and not be cut
 
 typedef struct { double u, v; uint32_t n; int64_t dk; int kind, cut; } d3det_t;   // kind 1 normal, 2 core, 3 streak
 typedef struct { int x0, y0, x1, y1; } d3box_t;
@@ -56,6 +63,7 @@ typedef struct { int x0, y0, x1, y1; } d3box_t;
 typedef struct {
     uint32_t n; uint64_t sx, sy, sp, st, sxx, syy; int64_t sxy; int x0, x1, y0, y1;
     int touch;
+    int ce[4];                                     // pixels on the window's left, right, top, bottom edge (not frame edges)
 } d3blob_t;
 
 typedef struct {
@@ -71,6 +79,7 @@ typedef struct {
     d3det_t det[D3_NDET];
     int ndet;
     int wx0, wy0, wx1, wy1;                        // window of the last det3_detect
+    int cut_thin;                                  // px at S = 1 (D3_CUT_THIN; 0: any contact cuts)
     const uint8_t *cthr;
     // first learn: per flicker phase, per row
     uint32_t *acc;
@@ -88,6 +97,7 @@ static inline void *d3_alloc(size_t n) {
 static inline void det3_init(det3_t *d, int W, int H, int S) {
     memset(d, 0, sizeof *d);
     d->W = W; d->H = H; d->S = S;
+    d->cut_thin = D3_CUT_THIN;
     d->ratio = 50; d->black = 4; d->nmin = 12; d->dark_max = 0.8f; d->shift = 6; d->dark_shift = 10;
     size_t n = (size_t)W * H;
     d->bg16 = d3_alloc(n * 2); d->bg = d3_alloc(n); d->thr = d3_alloc(n); d->thr2 = d3_alloc(n);
@@ -415,6 +425,10 @@ static inline d3blob_t d3_fill(det3_t *d, const uint8_t *p, int i) {
         if (x > b.x1) b.x1 = x;
         if (y < b.y0) b.y0 = y;
         if (y > b.y1) b.y1 = y;
+        b.ce[0] += x == x0w && x0w > 0;
+        b.ce[1] += x == x1w - 1 && x1w < W;
+        b.ce[2] += y == y0w && y0w > 0;
+        b.ce[3] += y == y1w - 1 && y1w < d->H;
 #define D3_PUSH(k) if (stamp[k] != cur && p[k] < thr[k]) { stamp[k] = cur; stack[sp++] = k; }
         if (x > x0w) D3_PUSH(j - 1)
         if (x < x1w - 1) D3_PUSH(j + 1)
@@ -425,8 +439,8 @@ static inline d3blob_t d3_fill(det3_t *d, const uint8_t *p, int i) {
     return b;
 }
 static inline int d3_cut(const det3_t *d, const d3blob_t *b) {
-    return (b->x0 == d->wx0 && d->wx0 > 0) || (b->x1 == d->wx1 - 1 && d->wx1 < d->W) ||
-           (b->y0 == d->wy0 && d->wy0 > 0) || (b->y1 == d->wy1 - 1 && d->wy1 < d->H);
+    int thin = d->cut_thin * d->S;
+    return b->ce[0] > thin || b->ce[1] > thin || b->ce[2] > thin || b->ce[3] > thin;
 }
 static inline void d3_add(det3_t *d, double u, double v, uint32_t n, int64_t dk, int kind, int cut) {
     if (d->ndet < D3_NDET) d->det[d->ndet++] = (d3det_t){u, v, n, dk, kind, cut};

@@ -34,7 +34,7 @@ EXPO_A_SLOW = 1224 * LINE_US                # 9.75 ms: the most 100 fps allows (
 A_SLOW = (1254 + 0.95) * LINE_US            # 10.0 ms
 A_SLOW_LAT, A_FAST_LAT = 3000.0, 500.0      # camera A (local) line arrives this long after the frame timestamp
 B_LAT = 2000.0                              # camera B (Pi 3B): processing + the UART
-PI_OFFSET = -100.0                          # the Pi 3B's frames on the Pi 4B's clock (dual_core.ClockMap)
+PI_OFFSET = 0.0                             # the Pi 3B's frames on the Pi 4B's clock (dual_core.ClockMap)
 
 
 def ball(t_us):
