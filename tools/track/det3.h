@@ -79,6 +79,7 @@ typedef struct {
     d3det_t det[D3_NDET];
     int ndet;
     int wx0, wy0, wx1, wy1;                        // window of the last det3_detect
+    int small_streaks;                             // acam long exposures only, including re-search
     int cut_thin;                                  // px at S = 1 (D3_CUT_THIN; 0: any contact cuts)
     const uint8_t *cthr;
     // first learn: per flicker phase, per row
@@ -485,6 +486,7 @@ static inline void d3_pass(det3_t *d, const uint8_t *p, const uint8_t *map, uint
 }
 static inline void d3_streaks(det3_t *d, const uint8_t *p) {
     const int W = d->W, S = d->S;
+    const int first = d->ndet;
     double sx_ = d->spot_x;
     d->spot_x = -1;
     d->cthr = d->thr3;
@@ -500,7 +502,9 @@ static inline void d3_streaks(det3_t *d, const uint8_t *p) {
                 int i = y * W + x;
                 if (p[i] >= d->thr3[i] || d->stamp[i] == d->cur) continue;
                 d3blob_t b = d3_fill(d, p, i);
-                if (b.n < (uint32_t)D3_STREAK_NMIN * S * S || b.n > (uint32_t)D3_STREAK_NMAX * S * S) continue;
+                int small = d->small_streaks && b.n >= 160 && b.n < (uint32_t)D3_STREAK_NMIN * S * S;
+                int large = !first && b.n >= (uint32_t)D3_STREAK_NMIN * S * S && b.n <= (uint32_t)D3_STREAK_NMAX * S * S;
+                if (!small && !large) continue;
                 double n = b.n, mx = b.sx / n, my = b.sy / n;
                 double cxx = b.sxx / n - mx * mx, cyy = b.syy / n - my * my, cxy = b.sxy / n - mx * my;
                 double h = sqrt((cxx - cyy) * (cxx - cyy) / 4 + cxy * cxy);
@@ -508,7 +512,19 @@ static inline void d3_streaks(det3_t *d, const uint8_t *p) {
                 if (l2 <= 0) continue;
                 double L = sqrt(12 * l1), Wd = sqrt(12 * l2), fillr = n / (L * Wd);
                 double contrast = (double)d3_darkness(&b) / n;
-                if (L / Wd < D3_STREAK_ELONG || Wd < D3_STREAK_WMIN * S || Wd > D3_STREAK_WMAX * S ||
+                if (small) {
+                    // 40 mm ball at ~2 m, full-frame exposure. Its dark core
+                    // can disappear entirely. Use the existing 80% pass,
+                    // requiring a compact, filled streak (not a shadow edge
+                    // or a ring left by the laser). All dimensions in acam px.
+                    if (L < 16 || L > 60 || Wd < 9 || Wd > 22 || L < 1.35 * Wd ||
+                        fillr < 0.84 || fillr > 1.2 || contrast < 3) continue;
+                    // Prefer an existing dark-core centroid for the same ball.
+                    int duplicate = 0;
+                    for (int k = 0; k < first; k++)
+                        if (hypot(d->det[k].u - mx, d->det[k].v - my) < L / 2) { duplicate = 1; break; }
+                    if (duplicate) continue;
+                } else if (L / Wd < D3_STREAK_ELONG || Wd < D3_STREAK_WMIN * S || Wd > D3_STREAK_WMAX * S ||
                     L > D3_STREAK_LMAX * S || fillr < D3_STREAK_FILL_MIN || fillr > D3_STREAK_FILL_MAX ||
                     contrast < D3_STREAK_CONTRAST)
                     continue;
@@ -528,7 +544,7 @@ static inline int det3_detect(det3_t *d, const uint8_t *p, int x0, int y0, int x
     int S2 = d->S * d->S;
     d3_pass(d, p, d->thr, (uint32_t)d->nmin * S2, (uint32_t)D3_SPOT_NMIN * S2, 1, 0);
     d3_pass(d, p, d->thr2, (uint32_t)D3_CORE_NMIN * S2, (uint32_t)D3_CORE_SPOT_NMIN * S2, 2, 1);
-    if (!d->ndet) d3_streaks(d, p);
+    if (!d->ndet || d->small_streaks) d3_streaks(d, p);
     for (int i = 1; i < d->ndet; i++) {
         d3det_t t = d->det[i];
         int j = i;

@@ -60,7 +60,8 @@ def dir_cad_to_A(d):
 
 
 def load_intrinsics(path):
-    c = json.load(open(path))
+    with open(path) as f:
+        c = json.load(f)
     return np.array(c["K"], float), np.array(c["dist"], float)
 
 
@@ -111,7 +112,8 @@ class Stereo:
 
     @classmethod
     def from_json(cls, path):
-        c = json.load(open(path))
+        with open(path) as f:
+            c = json.load(f)
         return cls(np.radians(c["pitch_deg"]), np.radians(c["yaw_deg"]), np.radians(c["roll_deg"]),
                    os.path.join(ROOT, c["cal_A"]), os.path.join(ROOT, c["cal_B"]))
 

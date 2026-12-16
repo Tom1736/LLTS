@@ -3,10 +3,10 @@
 compare calibrations and fusion settings on the same recording. Runs on the PC.
 
   replay_dual.py RUN [--calib DIR ...] [--gate 16] [--lost-runs 20] [--a-lost-ms 60] [--a-px 1.5] [--b-px 1.0]
-                 [--q 1e10] [--init-sv 3000] [--init-sa 3e4] [--reanchor-sv 1500]
+                 [--score] [--timing] [--q 1e9] [--init-sv 3000] [--init-sa 3e4] [--reanchor-sv 1500]
 
 RUN: the run's log without extension (~/runs/follow3d_dual_<time>: its .csv and _lines.txt).
-The frames go in the order the tracker took them; each frame's arrival time ("now") is the CSV's
+Frames in a poll are fused in exposure order. A poll is reconstructed from the CSV's
 t_meas_us + lag_us (frames the tracker couldn't time get the previous one's). Limits: the cameras
 did what the recorded run's commands told them (bands, searches), not what this fusion would have
 sent, so a setting that changes the commands is judged only on frames the run happened to record.
@@ -15,6 +15,7 @@ Prints: time in TRACK, track lengths and why they ended, measurements used / gat
 import argparse
 import collections
 import csv
+import json
 import os
 import sys
 
@@ -26,46 +27,244 @@ sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(HERE, "..", "stereo"))
 sys.path.insert(0, os.path.join(HERE, "..", "dac"))
 import dual_core as dc  # noqa: E402
+import galvo  # noqa: E402
+import jump_guard  # noqa: E402
 import stereo  # noqa: E402
 
 
-def replay(run, S, **kw):
-    now_of = {}
-    for x in csv.DictReader(open(run + ".csv")):
-        if x["t_meas_us"] and x["lag_us"]:
-            now_of[(x["cam"], int(x["seq"]))] = int(x["t_meas_us"]) + int(x["lag_us"])
+def batches(run):
+    """Group frames by read time. CSV truncation can cost one microsecond."""
+    rows = {}
+    with open(run + ".csv") as log:
+        for row in csv.DictReader(log):
+            rows[row["cam"], int(row["seq"])] = row
+    now, batch = None, []
+    with open(run + "_lines.txt") as lines:
+        for ln in lines:
+            cam, _, raw = ln.partition("\t")
+            fr = dc.parse_dual(raw)
+            if fr is None:
+                continue
+            r = rows.get((cam, fr["seq"]), {})
+            arrival = int(r["t_meas_us"]) + int(r["lag_us"]) if r.get("t_meas_us") and r.get("lag_us") else now
+            if arrival is None:
+                continue
+            if now is None or abs(arrival - now) > 1:
+                if batch:
+                    yield now, batch
+                now, batch = arrival, []
+            fr["log"] = r
+            batch.append((cam, fr))
+    if batch:
+        yield now, batch
+
+
+class TimingScore:
+    """Isolate command timing with the same fusion and the same camera lines.
+    Compare the point held at each later A detection, excluding long gaps.
+    Model a step at the mirror midpoint and no clipping or jump limiting.
+    Polls cannot be interrupted while fusing or during solve/write."""
+    def __init__(self, period, delay_us, work_us=600):
+        self.period, self.delay, self.work = period, delay_us, work_us
+        self.due = [-np.inf, -np.inf]
+        self.busy = [-np.inf, -np.inf]
+        self.commands = [[], []]
+        self.timed = 0
+
+    def _command(self, F, t, i, period):
+        effective = t + self.work + self.delay
+        point = F.aim_point(effective + period / 2)
+        if point is None:
+            self.due[i] = -np.inf
+            return False
+        self.commands[i].append((effective, *F.project(point)[0]))
+        self.due[i] = t + period
+        self.busy[i] = t + self.work
+        return True
+
+    def before_read(self, F, now):
+        while np.isfinite(self.due[1]) and max(self.busy[1], self.due[1]) < now:
+            if not self._command(F, max(self.busy[1], self.due[1]), 1, self.period):
+                break
+            self.timed += 1
+
+    def poll(self, F, now, batch_us):
+        for i, period in enumerate((2500., self.period)):
+            t = max(now, self.busy[i]) + batch_us
+            self.busy[i] = t
+            if not F.ready():
+                self.due[i] = -np.inf
+            elif t >= self.due[i]:
+                self._command(F, t, i, period)
+
+    def report(self, observed):
+        if not observed or not all(self.commands):
+            return
+        samples = np.asarray(observed)
+        times, xy = samples[:, 0], samples[:, 1:]
+        valid = np.ones(len(times), bool)
+        err = []
+        for commands in self.commands:
+            cmd = np.asarray(commands)
+            j = np.searchsorted(cmd[:, 0], times, side="right") - 1
+            valid &= (j >= 0) & (times - cmd[j, 0] <= 10000)
+            err.append(np.linalg.norm(xy - cmd[j, 1:], axis=1))
+        print(f"   timing: {len(self.commands[0])} frame-only predictions, "
+              f"{len(self.commands[1])} periodic ({self.timed} between polls)")
+        if valid.any():
+            med, p95 = np.percentile(np.column_stack(err)[valid], [50, 95], axis=0)
+            print(f"   held projection at {valid.sum()} A detections, frame-only / periodic "
+                  f"median {med.round(2)} px, p95 {p95.round(2)} px")
+
+
+class AimScore:
+    """Compare on the same polls, using acam's own detections as a proxy.
+    The recorded aim time is the newest fused timestamp plus logged lead.
+    Replay uses poll time + estimated batch processing + 3 ms for the
+    command, mirror response and hold. Camera commands stay as recorded."""
+    def __init__(self, frame_us=450, cal=None, timing=None):
+        self.timing = timing
+        self.cal = cal
+        if cal is not None:
+            from follow3d_crop import FastAim
+            self.aim = FastAim(cal.g)
+            self.guard = jump_guard.JumpGuard()
+            self.angles, self.side, self.codes = (0., 0.), (0., 0.), (5., 5.)
+        self.frame_us = frame_us
+        self.observed, self.pairs = [], []
+        self.logged = self.replayed = 0
+        self.latest = None
+        self.last_aim = -float("inf")
+
+    def observe(self, batch):
+        self.batch_us = self.frame_us * len(batch)
+        self.original = None
+        for cam, fr in batch:
+            r = fr["log"]
+            if not r.get("t_meas_us"):
+                continue
+            t = int(r["t_meas_us"])
+            if r["mode"] != dc.TRACK:
+                self.latest = None
+            elif int(r["used"]):
+                self.latest = max(t, self.latest or t)
+            if cam == "A" and fr["trk"] == 1 and not fr["miss"] and fr["cands"]:
+                u, v, _ = min(fr["cands"], key=lambda c: (c[0] - fr["tu"]) ** 2 + (c[1] - fr["tv"]) ** 2)
+                self.observed.append((t, u, v))
+            if self.latest is not None and r.get("lead_ms") and np.isfinite(float(r["lead_ms"])):
+                lead = 1000 * float(r["lead_ms"])
+                self.original = self.latest + lead, lead, [float(r["aim" + k]) for k in "XYZ"]
+                self.old_codes = float(r["dac_x"]), float(r["dac_y"])
+                self.logged += 1
+
+    def sample(self, F, now):
+        if self.timing:
+            self.timing.poll(F, now, self.batch_us)
+        now += self.batch_us
+        if now - self.last_aim < 2500 or not F.ready():
+            return
+        self.last_aim = now
+        t = now + 3000
+        p = F.aim_point(t)
+        if p is None:
+            return
+        self.replayed += 1
+        if self.cal is not None:
+            angles = self.aim.angles_for(p, self.angles)
+            if np.isfinite(angles).all():
+                target, side = dc.tracking_codes(self.cal, angles, self.codes, self.side)
+                cmd = self.guard(*np.clip(target, .5, 9.5), *self.codes, now)
+                if max(abs(cmd[c] - self.codes[c]) for c in (0, 1)) > .002:
+                    self.codes, self.side = cmd, side
+                self.angles = angles
+        if self.original:
+            t0, lead, old = self.original
+            codes = (*self.old_codes, *self.codes) if self.cal is not None else ()
+            self.pairs.append((t0, t, lead, t - F.ekf.t, *F.project(np.asarray(old))[0], *F.project(p)[0], *codes))
+
+    def report(self):
+        if self.timing:
+            self.timing.report(self.observed)
+        print(f"   logged frame moves {self.logged}, frame-only replay predictions {self.replayed}, matched polls {len(self.pairs)}")
+        if not self.pairs or len(self.observed) < 2:
+            return
+        pairs = np.asarray(self.pairs)
+        ts, u, v = np.asarray(sorted(self.observed)).T
+
+        def pixel(t):
+            return np.column_stack([np.interp(t, ts, c) for c in (u, v)])
+
+        def bracketed(t):
+            i = np.searchsorted(ts, t).clip(1, len(ts) - 1)
+            return (ts[i] - ts[i - 1] <= 6500) & (t >= ts[0]) & (t <= ts[-1])
+
+        t0, t = pairs[:, 0], pairs[:, 1]
+        valid = bracketed(t0) & bracketed(t)
+        slow = valid & bracketed(t - 20000) & bracketed(t + 20000)
+        slow &= np.linalg.norm(pixel(t + 20000) - pixel(t - 20000), axis=1) < 20
+        errors = np.column_stack([np.linalg.norm(pairs[:, 4:6] - pixel(t0), axis=1),
+                                  np.linalg.norm(pairs[:, 6:8] - pixel(t), axis=1)])
+        print("   median lead (ms), logged / replay", np.round(np.median(pairs[:, 2:4], axis=0) / 1000, 2))
+        for label, mask in [("all", valid), ("slow", slow)]:
+            if mask.any():
+                med, p95 = np.percentile(errors[mask], [50, 95], axis=0)
+                print(f"   {label} ({mask.sum()}) acam difference in px, logged / replay, "
+                      f"median {med.round(2)}, p95 {p95.round(2)}")
+
+        self.jitter(t0, t, pairs[:, 4:8], slow, "px")
+        if self.cal is not None:
+            self.jitter(t0, t, 1000 * pairs[:, 8:12], slow, "mV")
+
+    @staticmethod
+    def jitter(t0, t, values, slow, units):
+        # Deviation from a straight path between adjacent slow-motion
+        # predictions. Use each run's command times, since spacing varies.
+        keep = slow[1:-1] & slow[:-2] & slow[2:]
+        deviations = []
+        for times, uv in [(t0, values[:, :2]), (t, values[:, 2:])]:
+            dt = np.diff(times)
+            near = (dt > 0) & (dt <= 40000)
+            keep &= near[:-1] & near[1:]
+            f = dt[:-1] / np.maximum(dt[:-1] + dt[1:], 1)
+            expected = uv[:-2] + f[:, None] * (uv[2:] - uv[:-2])
+            deviations.append(np.linalg.norm(uv[1:-1] - expected, axis=1))
+        if keep.any():
+            med, p95 = np.percentile(np.column_stack(deviations)[keep], [50, 95], axis=0)
+            print(f"   slow jitter ({keep.sum()}) in {units}, logged / replay, median {med.round(2)}, p95 {p95.round(2)}")
+
+
+def replay(run, S, score=None, **kw):
     F = dc.Fusion(S, acam_cal="B", local="A", **kw)
-    now = None
     segs, cur, why = [], None, collections.Counter()
     per = {c: collections.Counter() for c in "AB"}
-    for ln in open(run + "_lines.txt"):
-        cam, _, raw = ln.partition("\t")
-        fr = dc.parse_dual(raw)
-        if fr is None:
-            continue
-        now = now_of.get((cam, fr["seq"]), now)
-        if now is None:
-            continue
-        mode0 = F.mode
-        (F.on_b if cam == "B" else F.on_a)(fr, now)
-        row = F.row
-        if mode0 == dc.TRACK or F.mode == dc.TRACK:
-            c = per[cam]
-            c["frames"] += 1
-            if row.get("used"):
-                c["used"] += 1
-            elif row.get("n"):
-                c["gated"] += 1
-            else:
-                c["no blob"] += 1
-        if F.mode == dc.TRACK and cur is None:
-            cur = [now, now]
-        elif F.mode == dc.TRACK:
-            cur[1] = now
-        elif cur is not None:
-            segs.append((cur[1] - cur[0]) / 1e3)
-            why[(row.get("event") or "?").split(":")[0] + ": " + (row.get("event") or "").split(":")[-1].strip()[:40]] += 1
-            cur = None
+    for now, batch in batches(run):
+        if score:
+            if getattr(score, "timing", None):
+                score.timing.before_read(F, now)
+            score.observe(batch)
+        for cam, fr in dc.order_batch(batch, F.clock):
+            mode0 = F.mode
+            (F.on_b if cam == "B" else F.on_a)(fr, now)
+            row = F.row
+            if mode0 == dc.TRACK or F.mode == dc.TRACK:
+                c = per[cam]
+                c["frames"] += 1
+                if row.get("used"):
+                    c["used"] += 1
+                elif row.get("n"):
+                    c["gated"] += 1
+                else:
+                    c["no blob"] += 1
+            if F.mode == dc.TRACK and cur is None:
+                cur = [now, now]
+            elif F.mode == dc.TRACK:
+                cur[1] = now
+            elif cur is not None:
+                segs.append((cur[1] - cur[0]) / 1e3)
+                why[(row.get("event") or "?").split(":")[0] + ": " + (row.get("event") or "").split(":")[-1].strip()[:40]] += 1
+                cur = None
+        if score:
+            score.sample(F, now)
     if cur is not None:
         segs.append((cur[1] - cur[0]) / 1e3)
     return np.array(segs), why, per, F.stats
@@ -81,18 +280,34 @@ def main():
     ap.add_argument("--a-px", type=float, default=1.5)
     ap.add_argument("--b-px", type=float, default=1.0)
     ap.add_argument("--fps", type=float, default=300.0)
-    ap.add_argument("--q", type=float, default=1e10, help="filter: white-jerk PSD, mm^2/s^5")
+    ap.add_argument("--score", action="store_true", help="compare logged moves and replay predictions against later acam blobs")
+    ap.add_argument("--timing", action="store_true", help="compare frame-only and periodic holds on the same fusion")
+    ap.add_argument("--aim-us", type=float, default=dc.AIM_US, help="--timing: nominal period in us")
+    ap.add_argument("--delay-ms", type=float, default=.95, help="--timing: measured mirror delay in ms (23:37 run)")
+    ap.add_argument("--frame-us", type=float, default=450, help="--score: estimated processing time per frame in a poll (Pi 4B)")
+    ap.add_argument("--q", type=float, default=dc.DEFAULT_Q, help="filter: white-jerk PSD, mm^2/s^5")
     ap.add_argument("--init-sv", type=float, default=3000.0, help="track start: speed uncertainty, mm/s")
     ap.add_argument("--init-sa", type=float, default=3e4, help="track start: acceleration uncertainty, mm/s^2")
     ap.add_argument("--reanchor-sv", type=float, default=1500.0, help="camera A's first frame: speed uncertainty, mm/s")
     a = ap.parse_args()
+    if a.timing and (not np.isfinite(a.aim_us) or a.aim_us <= 0):
+        ap.error("--aim-us must be positive")
     run = a.run[:-4] if a.run.endswith(".csv") else a.run
     for cdir in a.calib or ["calib/galvo-2026-12-15d-fast"]:
         S = stereo.Stereo.from_json(os.path.join(ROOT, cdir, "stereo.json"))
-        segs, why, per, st = replay(run, S, gate_nis=a.gate, lost_runs=a.lost_runs, a_lost_us=a.a_lost_ms * 1000,
+        cal_path = os.path.join(ROOT, cdir, "galvo.json")
+        cal = None
+        if a.score and os.path.exists(cal_path):
+            with open(cal_path) as f:
+                cal = galvo.Calibration.from_dict(json.load(f))
+        timing = TimingScore(a.aim_us, a.delay_ms * 1000) if a.timing else None
+        score = AimScore(a.frame_us, cal, timing) if a.score or timing else None
+        segs, why, per, st = replay(run, S, score=score, gate_nis=a.gate, lost_runs=a.lost_runs, a_lost_us=a.a_lost_ms * 1000,
                                     a_px=a.a_px, b_px=a.b_px, b_period_us=1e6 / a.fps, q=a.q, init_sv=a.init_sv,
                                     init_sa=a.init_sa, reanchor_sv=a.reanchor_sv)
         print(f"== {cdir}")
+        if score:
+            score.report()
         if len(segs):
             print(f"   TRACK {segs.sum() / 1e3:.1f} s in {len(segs)} tracks: median {np.median(segs):.0f} ms, "
                   f"90% {np.percentile(segs, 90):.0f} ms, longest {segs.max():.0f} ms")
@@ -104,6 +319,7 @@ def main():
             print(f"   camera {c} in TRACK: {p['frames']} frames, used {100 * p['used'] / n:.0f} %, "
                   f"gated {100 * p['gated'] / n:.0f} %, no blob {100 * p['no blob'] / n:.0f} %")
         print("   tracks ended by: " + ", ".join(f"{k} {v}" for k, v in why.most_common(4)))
+        print(f"   stereo reversals {st.get('bounces', 0)}")
         print(f"   candidates {st['acq']}, confirmed {st['confirm_ok']}, not confirmed {st['confirm_fail']}")
 
 

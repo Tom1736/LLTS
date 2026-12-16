@@ -6,7 +6,7 @@ cameras banded at 400 fps) stays as it is.
 Cameras (since 2026-12-08 camera A runs here and camera B on the Pi 3B):
   A  this Pi, acam (started here; the stereo calibration's camera B): 1280x800 mode. While it
      follows the object, a band at 1 ms exposure and ~805 fps around its own prediction; after 2
-     misses in a row, and for acquisition, whole frames at 100 fps and 9.75 ms exposure (search
+     misses in a row, and for acquisition, whole frames at 100 fps and 3.1 ms exposure (search
      from the "pred" this program sends, grown until the next frame), back to the band once found.
      Discards frames it has no time for. Not phase locked; the pulse timestamps its frames, and
      they give this Pi's clock its reference edges.
@@ -17,10 +17,10 @@ Cameras (since 2026-12-08 camera A runs here and camera B on the Pi 3B):
   Both keep their background up to date all the time (det3.h); there is no frozen background.
 Fusion (dual_core.py): one EKF in 3D (the calibration's camera A frame, as the galvo calibration)
   fed by each camera's view ray at that frame's own time, the modes TRACK / ACQUIRE / CONFIRM, and
-  the commands to the cameras. lost_runs (5) camera B frames in a row, or --a-lost-ms (60) without
+  the commands to the cameras. lost_runs (20) camera B frames in a row, or --a-lost-ms (60) without
   an accepted camera A measurement, switch to acquisition.
-Aim: as follow3d_crop.py, at the filter's position for t_command + D + hold x --aim-us, on whatever
-  frame comes but at most every --aim-us (2.5 ms). The delay test runs on camera B (the band
+Aim: predict at command completion + D + hold x --aim-us. During tracking the camera wait
+  also wakes on the next aim deadline, even when neither camera has a frame. The delay test runs on camera B (the band
   camera, on the Pi 3B; its frames mapped onto this clock), the galvo zero pairs camera A's spot
   (whole SLOW frames while "spot 1") with camera B's newest spot; both and the background re-learn
   at start are follow3d_crop.py's.
@@ -41,8 +41,8 @@ starts fastcam with -K).
 Laser safety: the beam scans the zero grid and the delay steps at start and then follows the
 object, so keep faces out of the area the galvo can reach.
 
-usage: follow3d_dual.py [--fps 300] [--q MM2_S5] [--lost-runs 5] [--a-lost-ms 60] [--lead-ms D | --no-delay-test]
-                        [--aim-us 2500] [--remote-offset-us 0] [--snap [FILE]] [follow3d_crop.py's options] [-- acam options]
+usage: follow3d_dual.py [--fps 300] [--q MM2_S5] [--lost-runs 20] [--a-lost-ms 60] [--lead-ms D | --no-delay-test]
+                        [--aim-us 1500] [--remote-offset-us 0] [--snap [FILE]] [follow3d_crop.py's options] [-- acam options]
 """
 import argparse
 import collections
@@ -213,15 +213,18 @@ class DualStream:
             if fr is not None:
                 self._add_b(fr, "udp", out)
 
-    def events(self):
-        """Yields (cam, frame, now): cam "A" (local) or "B" (remote), or (None, None, now) about every second."""
-        pl = select.poll()
-        pl.register(self.fd, select.POLLIN)
-        pl.register(self.sock.fileno(), select.POLLIN)
+    def batches(self, timer=None):
+        """Wake for camera data or a prediction deadline. select takes a
+        fractional timeout, unlike poll's integer milliseconds."""
+        fds = [self.fd, self.sock.fileno()]
         if self.sfd >= 0:
-            pl.register(self.sfd, select.POLLIN)
+            fds.append(self.sfd)
         while True:
-            ev = dict(pl.poll(1000))
+            timeout = timer.timeout() if timer is not None else 1.
+            ev, _, _ = select.select(fds, [], [], timeout)
+            if not ev:
+                yield [], clock_us()
+                continue
             got_b = []
             self._read_b(got_b)
             lines = []
@@ -231,6 +234,7 @@ class DualStream:
                     return
                 *lines, self.buf = (self.buf + data).split(b"\n")
             now = time.monotonic_ns() // 1000
+            batch = []
             for line in lines:
                 line = line.decode(errors="replace")
                 if line.startswith("#"):
@@ -246,11 +250,21 @@ class DualStream:
                 self.last["A"] = fr
                 if fr["sst"] == 0:
                     self.last_spot["A"] = fr
-                yield "A", fr, now
-            for fr in got_b:
-                yield "B", fr, now
-            if not got_b and not lines:
-                yield None, None, now
+                batch.append(("A", fr))
+            batch.extend(("B", fr) for fr in got_b)
+            yield batch, now
+
+    def events(self):
+        """Startup adapters use camera A first, as before."""
+        for batch, now in self.batches():
+            for cam, fr in batch or [(None, None)]:
+                yield cam, fr, now
+
+    def tracking_events(self, timer):
+        for batch, now in self.batches(timer):
+            ordered = dc.order_batch(batch, self.clock)
+            for i, (cam, fr) in enumerate(ordered or [(None, None)]):
+                yield cam, fr, now, i + 1 >= len(ordered)
 
     def pairs(self):
         for cam, fr, now in self.events():
@@ -368,9 +382,10 @@ def scan_spots(stream, galvo, codes, lo, hi, band_cmd, band_h=160, frames=ZERO_F
 
 
 def startup_recal(stream, galvo, laser, to, S, cal, a, lo, hi, cdir):
-    """Start-of-run recalibration (tools/stereo/recal.py). Returns (S, cal) to use, or None for
-    "keep the stored ones". Saves an accepted one to ~/runs/recal_<time>/; when it fails, falls
-    back to the newest accepted one of the last 24 h made from the same --calib."""
+    """Start-of-run recalibration (tools/stereo/recal.py). Returns (S, cal) to use, or, when it
+    fails, a string with the reason: the caller stops then (no fallback to an older recal or to
+    --calib as stored, since 2026-12-16). Saves an accepted one to ~/runs/recal_<time>/, and the
+    spots and report of a rejected one too."""
     codes = recal.grid_codes(a.recal_grid, a.recal_span) * max(1, a.recal_passes)
     glo, ghi = max(5.0 - a.recal_span, lo), min(5.0 + a.recal_span, hi)
     print(f"recal: galvo warm-up {a.recal_warmup:g} s, then a laser grid of {a.recal_grid}x{a.recal_grid} codes at "
@@ -394,7 +409,7 @@ def startup_recal(stream, galvo, laser, to, S, cal, a, lo, hi, cdir):
     for r in rows:
         print(r, file=sys.stderr)
     if V is None:
-        res = None
+        return rows[-1] if rows else "scan failed"
     else:
         res = recal.recalibrate(V, Sd, UV, S, cal, wall_mm=a.wall_mm, limits=dict(max_turn_deg=a.recal_max_turn))
         for r in res["rows"]:
@@ -419,18 +434,104 @@ def startup_recal(stream, galvo, laser, to, S, cal, a, lo, hi, cdir):
             print(f"recal: could not save to {out}: {e}", file=sys.stderr)
             if res["ok"]:
                 return res["S"], res["cal"]
-    for d in sorted(glob.glob(os.path.expanduser("~/runs/recal_*/galvo.json")), reverse=True):
-        try:
-            g = json.load(open(d))
-            if g.get("source") != a.calib or time.time() - os.path.getmtime(d) > 24 * 3600:
-                continue
-            S2 = stereo.Stereo.from_json(os.path.join(os.path.dirname(d), "stereo.json"))
-            print(f"recal FAILED: using the last accepted one, {os.path.dirname(d)}", file=sys.stderr, flush=True)
-            return S2, gmodel.Calibration.from_dict(g)
-        except (OSError, KeyError, ValueError):
-            continue
-    print(f"recal FAILED: using {a.calib} as stored (no accepted recal of the last 24 h)", file=sys.stderr, flush=True)
-    return None
+        return next((r for r in res["rows"] if "REJECTED" in r), res["rows"][-1] if res["rows"] else "rejected")
+
+
+def clock_us():
+    return time.monotonic_ns() // 1000
+
+
+class AimLoop:
+    """One owner of the DAC. Camera batches and timer wakes share the same
+    predictor, freshness checks, jump guard and write rate limit."""
+    def __init__(self, args, cal, galvo, laser, guard, delay, moves, clock=clock_us):
+        self.args, self.cal, self.galvo = args, cal, galvo
+        self.laser, self.guard, self.delay = laser, guard, delay
+        self.moves, self.clock = moves, clock
+        self.lo, self.hi = map(float, args.range.split(","))
+        self.aim = FastAim(cal.g)
+        self.angles, self.side = (0., 0.), (0., 0.)
+        self.due = -math.inf
+        self.armed = False
+        self.work_us = 700.  # solve plus DAC write, refined on each move
+        self.leads = []
+        self.coast = self.between = self.streak = 0
+
+    def timeout(self):
+        if not self.armed:
+            return 1.
+        return max(0., min(1., (self.due - self.clock()) / 1e6))
+
+    def stop(self):
+        self.armed = False
+        self.streak = 0
+        self.laser.set(False)
+
+    def tick(self, F, frame, used):
+        a, g = self.args, self.galvo
+        if a.no_aim or not F.ready():
+            self.stop()
+            return None
+        start = self.clock()
+        if start < self.due or (not frame and not self.armed):
+            return None
+        # Skip elapsed deadlines. Never issue a burst to catch up.
+        self.due = start + a.aim_us
+        target = start + self.work_us + self.delay + a.hold * a.aim_us
+        p = F.aim_point(target, COAST_US, predict=not a.no_predict)
+        if p is None:
+            self.stop()
+            return None
+        angles = self.aim.angles_for(p, guess=self.angles)
+        if not all(map(math.isfinite, angles)):
+            self.stop()
+            return None
+        volts, side = dc.tracking_codes(self.cal, angles, (g.x, g.y), self.side)
+        tx, ty = (min(max(v, self.lo), self.hi) for v in volts)
+        if self.guard is not None:
+            ne = self.guard.n_engaged
+            tx, ty = self.guard(tx, ty, g.x, g.y, self.clock())
+            if self.guard.n_engaged != ne:
+                print("jump guard engaged", file=sys.stderr, flush=True)
+        step = max(abs(tx - g.x), abs(ty - g.y))
+        if a.max_step > 0 and step > a.max_step:
+            k = a.max_step / step
+            tx, ty = g.x + (tx - g.x) * k, g.y + (ty - g.y) * k
+        # A scheduler stall during the solve must not send an expired aim.
+        now = self.clock()
+        if (not math.isfinite(tx + ty) or now - start >= a.aim_us
+                or now + self.delay + a.hold * a.aim_us > min(F.t_a_used, F.t_b_used) + F.a_age):
+            self.stop()
+            return None
+        self.armed = not a.no_predict
+        self.angles = angles
+        result = None
+        if step > .002:
+            g.move(tx, ty)
+            done = self.clock()
+            self.work_us += .1 * (min(done - start, 2 * a.aim_us) - self.work_us)
+            self.side = side
+            lead = (target - F.ekf.t) / 1000
+            self.leads.append(lead)
+            self.coast += not used
+            self.between += not frame
+            result = p, lead
+            self.moves.write(f"{start}\t{done}\t{target:.0f}\t{F.ekf.t:.0f}\t{int(not frame)}\t"
+                             f"{p[0]:.2f}\t{p[1]:.2f}\t{p[2]:.2f}\t{g.x:.4f}\t{g.y:.4f}\n")
+        self.streak += 1
+        if self.streak >= 2:
+            self.laser.set(True)
+        return result
+
+
+def acam_exposure(options):
+    """Use shorter full frames for dual tracking only. Preserve explicit
+    acam overrides and the standalone camera's original option defaults."""
+    if any(opt.startswith(("-E", "-j", "-P")) for opt in options):
+        return []
+    # 3100 us x 200 matches the old 9754 us x 64 to within 1%.
+    return ["-E", str(int(dc.ACQUIRE_US)), "-j", "200"]
+
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
@@ -440,13 +541,13 @@ def main():
     ap.add_argument("--fps", type=float, default=300, help="camera B's frame rate (fastcam.sh -f on the Pi 3B; must match). 300: at 400 the Pi 3B has no headroom (2.5 ms a frame, ~2.1 ms used)")
     ap.add_argument("--a-max-fps", type=float, default=400, help="cap camera A's fast mode (acam -M; 0 = its "
                     "maximum, ~805 fps): this Pi's Python fusion keeps up with ~400 camera A lines a second")
-    ap.add_argument("--aim-us", type=float, default=2500, help="aim at most this often, us (on whatever frame comes)")
+    ap.add_argument("--aim-us", type=float, default=dc.AIM_US, help="prediction period in us, including between frames (default %(default)g)")
     ap.add_argument("--range", default="0.5,9.5", help="DAC limits, V")
-    ap.add_argument("--max-step", type=float, default=0, help="largest DAC change per frame, V (0 = no limit)")
+    ap.add_argument("--max-step", type=float, default=0, help="largest DAC change per command, V (0 = no limit)")
     jump_guard.add_args(ap)
     ap.add_argument("--depth", default="200,6000", help="accepted distance from camera A, mm")
     ap.add_argument("--k", type=int, default=5, help="blobs per frame in camera A's lines (acam -k)")
-    ap.add_argument("--q", type=float, default=1e10, help="filter: white-jerk PSD, mm^2/s^5")
+    ap.add_argument("--q", type=float, default=dc.DEFAULT_Q, help="filter: white-jerk PSD, mm^2/s^5")
     ap.add_argument("--a-px", type=float, default=1.5, help="filter: camera A blob error, px (1280x800)")
     ap.add_argument("--b-px", type=float, default=1.0, help="filter: camera B blob error, px (640x400)")
     ap.add_argument("--gate", type=float, default=16.0, help="largest normalised innovation (NIS, 2 dof) of a blob the filter takes")
@@ -490,7 +591,8 @@ def main():
     ap.add_argument("--zero-span", type=float, default=1.5, help="zero grid: 5 V +- this, V")
     ap.add_argument("--zero-max-mrad", type=float, default=6.0)
     ap.add_argument("--zero-required", action="store_true",
-                    help="stop if the start-up recal/zero fails instead of using the last good one")
+                    help="--startup zero: stop if the zero fails instead of using the last good one "
+                         "(a failed recal always stops)")
     ap.add_argument("--peer-host", default="192.168.1.94", help="the Pi 3B, for commands")
     ap.add_argument("--ctrl-port", type=int, default=5006, help="command port of acam (here) and fastcam (Pi 3B) (-C)")
     ap.add_argument("--serial", default="/dev/ttyAMA0", help="UART for camera B's lines and its commands; '' = UDP only")
@@ -506,6 +608,8 @@ def main():
     ap.add_argument("--snap-mbps", type=float, default=24.0, help="acam -o: snapshot rate cap, MB/s (the SD card writes ~28)")
     ap.add_argument("acam", nargs="*", help="options passed to this Pi's acam (after --)")
     a = ap.parse_args()
+    if not math.isfinite(a.aim_us) or a.aim_us <= 0:
+        ap.error("--aim-us must be positive")
     guard = jump_guard.from_args(a)
     lo, hi = (float(v) for v in a.range.split(","))
     zlo, zhi = (float(v) for v in a.depth.split(","))
@@ -526,7 +630,8 @@ def main():
     if a.laser_always_on and a.laser_gpio < 0:
         ap.error("--laser-always-on needs the laser switch (--laser-gpio >= 0); use --laser-switched with --laser-gpio -1")
     cam_args = (["-k", str(a.k), "-C", str(a.ctrl_port)] + (["-M", str(a.a_max_fps)] if a.a_max_fps > 0 else [])
-                + (["-K"] if a.laser_always_on else []) + (["-O", a.snap, "-o", str(a.snap_mbps)] if a.snap else []) + a.acam)
+                + (["-K"] if a.laser_always_on else []) + (["-O", a.snap, "-o", str(a.snap_mbps)] if a.snap else [])
+                + acam_exposure(a.acam) + a.acam)
     cam = subprocess.Popen([os.path.join(HERE, "acam")] + cam_args, stdout=subprocess.PIPE, bufsize=0)
     if a.no_aim:
         class _Hold:
@@ -553,11 +658,8 @@ def main():
     to = {"A": cmd.b, "B": cmd.a}                                 # camera A = acam here, camera B = fastcam there
     send = lambda out: [to[c](m) for c, m in out]   # noqa: E731
     D = (a.lead_ms * 1000) if a.lead_ms is not None else DEFAULT_LEAD_MS * 1000
-    last_t, last_s = np.zeros(2), [0, 0]
-    w_dac = 300.0
-    n_aimed = n_coast = aims_in_row = 0
-    last_aim = -1e18
-    leads, nis_a, nis_b = [], [], []
+    nis_a, nis_b = [], []
+    timer = moves_file = moves = None
     os.makedirs(os.path.dirname(os.path.abspath(a.log)), exist_ok=True)
     log_file = open(a.log, "w")
     log = AsyncWriter(log_file.write)
@@ -573,12 +675,11 @@ def main():
         startup = "none" if (a.no_aim or a.no_zero) else a.startup
         if startup == "recal":
             res = startup_recal(stream, galvo, laser, to, S, cal, a, lo, hi, cdir)
-            if res is not None:
-                S, cal = res
-                F.set_stereo(S)
-            elif a.zero_required:
-                print("recal failed and --zero-required: stopping", file=sys.stderr)
-                return
+            if isinstance(res, str):
+                raise SystemExit(f"ERROR: start-up recalibration failed, stopping ({res.strip()}). "
+                                 f"Start again, or use --startup none to run with {a.calib} as stored.")
+            S, cal = res
+            F.set_stereo(S)
         elif startup == "zero":
             print(f"galvo zero: 3x3 codes at 5 +- {a.zero_span} V; laser on, keep the object out of the beam",
                   file=sys.stderr, flush=True)
@@ -615,7 +716,6 @@ def main():
                     print(f"zero FAILED: aiming with the last good zero, {zs[-1]}", file=sys.stderr)
                 except (IndexError, OSError, KeyError, ValueError) as e:
                     print(f"zero FAILED: aiming with the calibration's offsets (no last zero: {e})", file=sys.stderr)
-        aim = FastAim(cal.g)
         if not a.no_bg:
             print("new background in both cameras: keep the object out of view for ~1.5 s", file=sys.stderr, flush=True)
             print(relearn_background(stream, ["127.0.0.1", a.peer_host], a.ctrl_port), file=sys.stderr, flush=True)
@@ -637,7 +737,12 @@ def main():
             return
         send([("A", "acq"), ("B", "idle")])
 
-        for cam_n, fr, now in stream.events():
+        moves_path = os.path.splitext(a.log)[0] + "_moves.tsv"
+        moves_file = open(moves_path, "w")
+        moves = AsyncWriter(moves_file.write)
+        moves.write("start_us\tdone_us\ttarget_us\tstate_us\tbetween\tX\tY\tZ\tdac_x\tdac_y\n")
+        timer = AimLoop(a, cal, galvo, laser, guard, D, moves)
+        for cam_n, fr, now, batch_end in stream.tracking_events(timer):
             if t_start is None:
                 t_start = t_print = now
                 print("dual-rate tracking: acquisition in camera A", file=sys.stderr, flush=True)
@@ -653,54 +758,15 @@ def main():
                     print(f"{F.mode}: {row.get('event') or ''}", file=sys.stderr, flush=True)
                 if row.get("used"):
                     (nis_a if cam_n == "A" else nis_b).append(row["nis"])
-                aimP, lead = None, math.nan
-                # laser: on only while something is tracked and the galvo follows it. Off at once when
-                # the track ends or isn't ready (checked on every frame); on after 2 aims in a row, so
-                # the galvo has reached the object before the beam shows
-                tracked = not a.no_aim and F.mode == dc.TRACK and F.ready()
-                if not tracked:
-                    aims_in_row = 0
-                    laser.set(False)
-                # aim on whatever frame comes, at most every --aim-us (camera A alone runs at up to ~805 fps)
-                if tracked and now - last_aim >= a.aim_us:
-                    last_aim = now
-                    t_cmd = time.monotonic_ns() // 1000 + w_dac
-                    t_aim = F.ekf.t if a.no_predict else t_cmd + D + a.hold * a.aim_us
-                    Pa = F.aim_point(t_aim, COAST_US)
-                    tt = aim.angles_for(Pa, guess=last_t) if Pa is not None else np.array([math.nan, math.nan])
-                    if not np.all(np.isfinite(tt)):
-                        aims_in_row = 0                       # nothing to aim at (coasting too long, out of range)
-                        laser.set(False)
-                    if np.all(np.isfinite(tt)):
-                        cur = (galvo.x, galvo.y)
-                        V = cal.codes(*tt, last_s)
-                        for _ in range(2):
-                            s_ = [int(np.sign(V[c] - cur[c])) or last_s[c] for c in (0, 1)]
-                            V = cal.codes(*tt, s_)
-                        tx, ty = min(max(V[0], lo), hi), min(max(V[1], lo), hi)
-                        if guard is not None:          # flip-flop between far-apart targets: slow down
-                            ne = guard.n_engaged
-                            tx, ty = guard(tx, ty, galvo.x, galvo.y, time.monotonic_ns() // 1000)
-                            if guard.n_engaged != ne:
-                                print("jump guard: aim flip-flops between far-apart targets, galvo slowed "
-                                      "to %g V/s" % (guard.slew_v_us * 1e6), file=sys.stderr, flush=True)
-                        step = max(abs(tx - galvo.x), abs(ty - galvo.y))
-                        if a.max_step > 0 and step > a.max_step:
-                            k = a.max_step / step
-                            tx, ty = galvo.x + (tx - galvo.x) * k, galvo.y + (ty - galvo.y) * k
-                        if step > 0.002 and np.all(np.isfinite([tx, ty])):
-                            last_s = [int(np.sign(tx - galvo.x)) or last_s[0], int(np.sign(ty - galvo.y)) or last_s[1]]
-                            tw = time.monotonic_ns() // 1000
-                            galvo.move(tx, ty)
-                            w_dac = 0.9 * w_dac + 0.1 * (time.monotonic_ns() // 1000 - tw)
-                            n_aimed += 1
-                            n_coast += not row.get("used")
-                            aimP, lead = Pa, (t_aim - F.ekf.t) / 1000
-                            leads.append(lead)
-                        last_t = tt
-                        aims_in_row += 1
-                        if aims_in_row >= 2:
-                            laser.set(True)
+                if not batch_end and not F.ready():
+                    timer.stop()
+            # Consume all data from the poll first. A timeout has no frame,
+            # cannot count as a measurement, and never changes fusion state.
+            move = None
+            if batch_end:
+                move = timer.tick(F, fr is not None, bool(fr is not None and F.row.get("used")))
+            if fr is not None:
+                aimP, lead = move or (None, math.nan)
                 f3 = lambda v: "nan,nan,nan" if v is None else f"{v[0]:.1f},{v[1]:.1f},{v[2]:.1f}"   # noqa: E731
                 kx = F.ekf.x[:3] if F.ekf.n else None
                 kv = F.ekf.x[3:6] if F.ekf.n else None
@@ -742,21 +808,26 @@ def main():
         galvo.close()
         log.close()
         log_file.close()
+        if moves:
+            moves.close()
+            moves_file.close()
         if lines:
             lines.close()
             lines_file.close()
         cam.wait()
         if sfd >= 0:
             os.close(sfd)
+    if timer is None:
+        return
     med = lambda v: f"{sorted(v)[len(v) // 2]:.1f}" if v else "-"   # noqa: E731
     st = F.stats
     print(f"frames A {st['a_frames']} (too old {st['a_old']}) B {st['b_frames']} (not on this clock {st['b_unmapped']}, too old {st.get('b_old', 0)}); "
           f"used A {st['a_used']} B {st['b_used']} (median NIS A {med(nis_a)} B {med(nis_b)}); gated out A {st['a_gated']} "
           f"B {st['b_gated']}; candidates {st['acq']}, confirmed {st['confirm_ok']}, not confirmed {st['confirm_fail']}, "
           f"lost {st['lost']}; camera B lines over {', '.join(f'{k} {v}' for k, v in stream.n_via.items()) or '-'} "
-          f"(damaged {stream.n_serial_bad}); galvo moves {n_aimed} ({n_coast} without a measurement in that frame); "
-          f"median lead {med(leads)} ms; galvo left at {galvo.x:.2f} {galvo.y:.2f}; laser {laser.summary()}; "
-          f"log {a.log}", file=sys.stderr)
+          f"(damaged {stream.n_serial_bad}); galvo moves {len(timer.leads)} ({timer.coast} without a measurement, {timer.between} between polls); "
+          f"median lead {med(timer.leads)} ms; galvo left at {galvo.x:.2f} {galvo.y:.2f}; laser {laser.summary()}; "
+          f"log {a.log}, moves {moves_path}", file=sys.stderr)
     print(guard.summary() if guard is not None else "jump guard off (--no-jump-guard)", file=sys.stderr)
 
 

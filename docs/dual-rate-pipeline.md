@@ -25,9 +25,9 @@ The sensor stays in its 1280×800 mode. Changing to the 640×400 mode would rest
 | | FAST (following) | SLOW (re-search, acquisition) |
 |---|---|---|
 | Rows | a band around the prediction for the next 3 frames, 48–240 rows | the whole frame |
-| Exposure | 1 ms (`-e`) | 9.75 ms: the most 100 fps allows (`-E`) |
+| Exposure | 1 ms (`-e`) | 3.1 ms in dual mode (`-E`), 9.75 ms standalone |
 | Frame rate | the most 1 ms allows: VTS = max(exposure + 30, rows + 56) lines, so **~805 fps** for bands up to 99 rows, slower for taller bands (`-M` caps it) | 100 fps (`-f`) |
-| Gain | 248 (`-g`, 15.5×) | 64 (`-j`, 4×): 2.5× FAST's brightness |
+| Gain | 248 (`-g`, 15.5×) | 200 in dual mode (`-j`, 12.5×), 64 standalone |
 | Search | window around its own filter's prediction, inside the band | window from the fusion's `pred` (or its own prediction), grown until it is the whole frame or the next frame is waiting |
 
 Why not exactly what was asked:
@@ -76,12 +76,12 @@ The Pi 3B's frames (fastcam) come onto this clock through the shared 10 Hz pulse
 `remote_offset_us` is 0 (`--remote-offset-us`): measured optically with `timing_check.py` on 2026-12-15, +5 to +18 µs, within its noise. The −100 µs and the 1.9 ms SLOW correction of 2026-12-14 were artefacts of the test (see "Checks and fixes, 2026-12-15"). A camera B frame needs only the pulse reference to be mapped, not fastcam's phase lock.
 
 ## Filter
-- **State:** position, speed and acceleration in 3D (the calibration's camera A frame), white-jerk noise q = 1e10 mm²/s⁵.
+- **State:** position, speed and acceleration in 3D (the calibration's camera A frame), white-jerk noise q = 1e9 mm²/s⁵ (2026-12-16).
 - **Measurements:** each blob is its own measurement: a view ray in normalised undistorted coordinates, at that frame's own time. Camera A every ~1.25 ms in FAST (10 ms in SLOW); camera B every 2.5 ms, its lines ~2 ms late over the UART. A late measurement makes the filter go back to its saved state before it and apply the later ones again.
 - **Why the miss is small:** the cameras sit 165 mm apart, so one camera's horizontal measurement mixes sideways position and depth. A depth error of d turns into about d × 165 / distance of sideways miss (~1/11 at 1.9 m). Vertical needs no depth. With both cameras fast, the depth is pinned well.
 - **Depth anchor:** the first camera A blob after a start triangulates with camera B's ray at that same moment.
 - **Camera A steering:** camera A finds its own way in FAST. It gets a `pred` (the filter projected into camera A at its next frame, with a 3σ window) when it missed, when it is in SLOW, or when it follows something other than the blob the filter took; at most one per 4 ms.
-- **When it aims:** every `--aim-us` (2.5 ms) on whatever frame comes, only while camera A has agreed within the last 25 ms and the position σ is small.
+- **When it aims:** at most once per `--aim-us` (1.5 ms), after fusing any waiting frames or on a timer between frames. Each track must pass the ball-size check. Both cameras must have agreed within 25 ms of the predicted command time and the position σ must be small.
 
 ## Laser switch (GPIO 26)
 Since 2026-12-10 the laser is switched by GPIO 26 on the Pi 4B (header pin 37, high = on; [hardware-setup.md](hardware-setup.md)). `follow3d_dual.py` drives it (`--laser-gpio`, through `gp8403.Marker` like `tools/dac/laser_blink.py`):
@@ -127,8 +127,8 @@ Since 2026-12-10 the laser is switched by GPIO 26 on the Pi 4B (header pin 37, h
 5. Then with the galvo: `./tools/track/start_dual.sh` runs the zero (acam's spot in SLOW frames at 9.75 ms and gain 64, fastcam's in its sweeping band) and the delay test (on fastcam, timestamps mapped to the Pi 4B). If the zero fails, `--no-zero` uses the last good zero.
 
 **Options worth knowing** (`follow3d_dual.py`, passed through `start_dual.sh`):
-- `--no-aim`, `--calib`, `--laser-gpio` (26; −1 = don't switch), `--laser-always-on`, `--aim-us` (2500), `--lost-runs` (20 camera B frames; 5 until 2026-12-15), `--a-lost-ms` (60), `--remote-offset-us` (0, measured 2026-12-15), `--confirm-ms`, `--q`, `--a-px`, `--b-px`, `--no-jump-guard` / `--jump-guard` (the galvo flip-flop guard, below).
-- acam options after `--`: `-W` misses to SLOW (2), `-x` SLOW misses to drop (5), `-g` / `-j` gains (248 / 64), `-M` FAST frame-rate cap, `-Y` tallest band (240).
+- `--no-aim`, `--calib`, `--laser-gpio` (26; −1 = don't switch), `--laser-always-on`, `--aim-us` (1500), `--lost-runs` (20 camera B frames; 5 until 2026-12-15), `--a-lost-ms` (60), `--remote-offset-us` (0, measured 2026-12-15), `--confirm-ms`, `--q`, `--a-px`, `--b-px`, `--no-jump-guard` / `--jump-guard` (the galvo flip-flop guard, below). `--zero-required` now only matters for `--startup zero`; a failed recal always stops.
+- acam options after `--`: `-W` misses to SLOW (2), `-x` SLOW misses to drop (5), `-g` / `-j` gains (248 / 200 in dual mode), `-M` FAST frame-rate cap, `-Y` tallest band (240).
 - fastcam options: append to `fastcam.sh`'s command line on the Pi 3B (`-A`: rewrite the band every frame).
 
 **Logs:** `~/runs/follow3d_dual_*.csv` (one row per frame of either camera), `*_lines.txt` (both cameras' raw lines), `/tmp/fastcam.log` on the Pi 3B ("#" lines only).
@@ -235,7 +235,7 @@ The cameras turn between runs (camera B's pitch: -0.19 deg overnight 12-15/16, -
 1. **Galvo warm-up**, 20 s (`--recal-warmup`): the galvo traces the grid's outline. In the first ~13 s of motion its horizontal mirror wanders by up to +-20 px against the same codes later (campaign grids of 12-15, 12-16, 12-16b, both cameras alike); after the warm-up two passes of the grid agreed within 1.5 px.
 2. **Grid**, 7x7 codes at 5 +- 3 V (`--recal-grid`, `--recal-span`), each approached from 0.5 V below, the centre again at the start and the end (drift check, 3 px). For each code fastcam's band is put on the row where acam sees the spot, and each camera's spot frames are taken while the galvo stands still (no frame pairing: fastcam's lines arrive some ms late). acam takes "spot 1" frames as whole frames at 1 ms and gain 1x (`acam -s`, `-i`): at SLOW's 9.75 ms the spot was always "too big" (open point 7). About 15 s.
 3. **Fit** (`tools/stereo/recal.py`): camera B's pitch and roll (epipolar condition, needs no distance) and the galvo's two offsets and two gains (the beam through the triangulated spot), robustly, every 4th code held out. **Yaw is kept**: it trades almost one-for-one against the galvo's horizontal offset (correlation 0.94-0.97). With a tape measurement, `--wall-mm` (top front edge of the front rail, level, to the wall) sets it.
-4. **Accepted** if >= 12 spots fit, epipolar median <= 1 px, held-out codes miss by <= 4 mrad median / 10 max, pitch and roll within 2 deg of the stored ones. Saved to `~/runs/recal_<time>/` (stereo.json, galvo.json, spots.csv, report.txt) and used for the run (`Fusion.set_stereo`). If rejected: the newest accepted one of the last 24 h from the same `--calib`, else `--calib` as stored (`--zero-required` stops instead).
+4. **Accepted** if >= 12 spots fit, epipolar median <= 1 px, held-out codes miss by <= 4 mrad median / 10 max, pitch and roll within 2 deg of the stored ones. Saved to `~/runs/recal_<time>/` (stereo.json, galvo.json, spots.csv, report.txt) and used for the run (`Fusion.set_stereo`). If rejected (or the scan fails), **the tracker stops with an error** (since 2026-12-16 late; before, it fell back to the newest accepted recal of the last 24 h, else `--calib` as stored): start again, or pass `--startup none` to run with `--calib` as stored. A rejected recal's spots.csv and report.txt are still saved.
 
 Offline (`python tools/stereo/recal.py --check`, the 7x7 grid taken from the campaigns' grid runs, scored on their separate hold-out runs): 12-15 2.8-3.0 mm median (stored, fitted to that campaign: 2.6), 12-16 2.0 mm (stored 5.0), 12-16b 3.3 mm (stored 86). Refitting only the offsets left 12-16 at 5.2-5.8 mm: the gains must be refitted. Passes recorded right after switch-on (the warm-up drift) were rejected. Live (12-16, 22:00, no SciPy on the Pi: own Levenberg-Marquardt, same results): 49 codes, 0 dropped, epipolar median 0.56-0.77 px, held out 3.1-3.5 mrad, pitch -1.107/-1.108 deg in two starts; scored on the evening campaign's hold-out run (recorded an hour before) 5.1 mm median, stereo part 0.30 px.
 
@@ -250,8 +250,111 @@ Offline (`python tools/stereo/recal.py --check`, the 7x7 grid taken from the cam
 - **Change (dual_core.Fusion, `assoc_us`):** camera B now follows camera A. Camera A's blob of the object (the one the filter used, else the one at acam's own target) is the reference; camera B's candidates count only on its view ray (gap < 3 mm + 2 mm per ms between the frames, at most 4 ms old). If that blob fails the gate, the filter is re-placed at the A + B point (if within 25 % of its depth; looser let a wrong pairing put the simulation 1.7 m off); none on the ray: camera B's frame counts as a miss. When camera B misses, its band is sent along camera A's view ray around the filter's depth (`line`), not to the filter's projection. Replay: 93 -> 88 tracks, about the same time in TRACK; the band commands can only be judged live.
 - Candidates at camera A's left and bottom edges (90 of 164, 12 confirmed) are dark corners / shadows, not outside camera B's view.
 
+## Latency and slow movement, 2026-12-16
+
+The 22:28 run used the accepted 22:28:54 recalibration. The camera lines often arrived in groups. The old loop handled all of A, then all of B, with a single read timestamp for the group. It usually aimed on the first line. Each older B measurement could then replay a whole group of A updates. The median time between logged moves was 17.38 ms despite the 2.5 ms aim period.
+
+- Fuse the frames already waiting in order of mid-exposure, aim once at the end and read the command clock then. There is no wait for a partner frame. Late arrivals across polls still replay the filter history. The filter reuses the measurement covariance from gating and projects single pixels directly.
+- Require two consistent B observations before a large stereo correction can replace the track. Relearn motion if the initial depth changes by more than a factor of two. Suppress a command if either camera's last accepted measurement will be over 25 ms old when it takes effect. The cameras can continue tracking through this gap.
+- Reduce the jerk noise to `1e9`. Over ten simulation seeds (1–10, 400/300 fps, 22:28 calibration), changing only q from 1e10 to 1e9 reduced the median of the per-run p95 transverse errors from 0.94 to 0.70 mm at slow speed near 580 mm and from 2.25 to 1.82 mm on the original faster path. Individual errors still reached 15.3 and 19.9 mm respectively.
+- Blend the calibrated hysteresis correction over 0.2 V of travel on a reversal. An immediate sign change would add 76 mV on the horizontal channel even for a tiny reversal. The 12-14 calibration step tests showed a much smaller band at 0.02 V than at 0.2–0.5 V. The 0.2 V transition is an estimate. The startup fit, voltage limits and jump guard are unchanged.
+
+**Pi 4B timing.** Offline, rows 20,900 through 27,599 (zero based) of the 22:28 log, parsing, batch ordering, fusion and readiness, excluding logs and hardware writes. Mean time per frame in polls ending in TRACK fell from 1.03 to 0.45 ms. Median time for those polls fell from 6.53 to 3.10 ms.
+
+**Recorded moves versus replay.** Each pair below is logged → replay. Reuse the recorded camera searches and poll times, allow 450 µs processing per line plus 3 ms for DAC, mirror and hold. Compare only polls with both a logged move and a replay prediction. Project each aim into acam at its own target time and compare with its local blob interpolated across gaps of at most 6.5 ms. Slow means less than 20 px movement over the surrounding 40 ms. Jitter is the distance of the middle of three slow samples from linear interpolation between its neighbours, with at most 40 ms between samples. DAC replay assumes default limits and guard settings.
+
+| Run | Matched slow samples / triples | Median slow aim difference (px) | Median projected jitter (px) | Median DAC jitter (mV) |
+|---|---:|---:|---:|---:|
+| 22:28:01 | 516 / 373 | 6.11 → 1.39 | 4.71 → 1.73 | 102 → 25 |
+| 22:15:03 | 55 / 20 | 7.46 → 3.18 | 5.41 → 2.33 | 75 → 19 |
+| 22:12:10 | 75 / 47 | 6.17 → 1.51 | 5.50 → 2.07 | 104 → 30 |
+
+For 22:28, p95 projected jitter fell from 17.96 to 6.91 px. Median prediction horizon on 1,213 matched polls fell from 26.27 to 13.56 ms. There were 1,278 replay predictions versus 1,588 logged moves. Stale stereo suppresses more commands. Time in TRACK went from 33.3 to 32.9 s. These are conditional estimates. They cannot measure the physical spot, the effect of holding the previous command during gaps, or how the new commands would change camera searches and queue lengths.
+
+To reproduce locally with the copied logs (ignored by Git), use the corresponding recalibration. Both earlier runs used `recal_20261216_221303`.
+
+```sh
+d=recordings/dual-20261216
+python3 -B tools/track/replay_dual.py "$d/follow3d_dual_20261216_222801" --calib "$d/recal_20261216_222854" --score
+python3 -B tools/track/sim_dual.py --calib "$d/recal_20261216_222854" --slow --seed 1
+python3 -B tools/track/test_dual.py
+```
+
+## Fast throws, 2026-12-16 23:04
+
+The largest delay was in camera A's first detection. In `recordings/track_20261216_230405`, the ball moved from (985, 398) to (361, 598) between 51.769 and 52.019 s. All 29 acquisition frames from sequence 9708 through 9736 reported zero candidates. The first candidate came at 52.059 s near the bounce, B confirmed at 52.103 s and the first move was logged around 52.125 s. Times are relative to the first CSV measurement and use mid-exposure for detections and poll time for the move.
+
+At ~2,600 px/s the ball moves ~25 px in A's 9.75 ms exposure. That spreads the dark centre over more than the ball's diameter. The existing 80% streak pass needed at least 1,200 pixels and 36 px width at A's resolution. Many of the outbound streaks covered just 250–360 pixels and were ~13 px wide. The delay-test fallback of 2.5 ms affects prediction after acquisition. It cannot explain the missing candidates.
+
+- For A's full-height exposures over 5 ms outside spot mode, the same streak pass now also accepts compact, filled streaks 9–22 px wide and 16–60 px long. Keep an existing dark centre for the same object. Check for streaks even when another object has a dark centre. The FAST detector and global brightness thresholds are unchanged.
+- During confirmation, follow nearby A observations and predict A's ray at each B exposure. Update B's search band ahead of motion, start A's narrower search early and initialise transverse velocity at the stereo depth. The confirmation deadline stays fixed. A move still requires stereo confirmation, a fresh A depth measurement and the usual readiness checks.
+
+**Snapshot replay.** Five selected outbound segments with clearly visible motion and no original candidate before the bounce. Each row includes every saved A snapshot in the interval. The last column compares the first recovered snapshot with the original CSV candidate time.
+
+| Time (s) | A sequence | Frames with a detection before → after | Earlier first detection |
+|---|---|---:|---:|
+| 22.191–22.361 | 6082–6099 | 0/5 → 5/5 | 210 ms |
+| 44.539–44.709 | 8838–8855 | 0/5 → 5/5 | 190 ms |
+| 51.769–52.019 | 9708–9733 | 0/7 → 7/7 | 290 ms |
+| 55.077–55.337 | 10104–10130 | 0/7 → 7/7 | 280 ms |
+| 57.570–57.780 | 10429–10450 | 0/6 → 6/6 | 240 ms |
+
+Snapshots sample acquisition at about 23 fps out of 100 fps. Background thresholds are rebuilt from periodic snapshots. The detector returned 62 additional candidates across 61 snapshots, none in the first 330 acquisition snapshots. The five segments measure recovery on known misses. Other candidates have no ground-truth labels. On the Pi 4B, mean offline detector time over 1,272 full-window searches went from 2.508 to 2.544 ms.
+
+**Stereo replay.** Keeping the original camera lines, TRACK time rose from 6.0 to 6.8 s. The log had 18 confirmations in 58 attempts and replay had 17 in 41. Median projected difference from A on 469 matched samples fell from 1.77 to 1.58 px. The README's slow-motion figure has only four matched samples here. On the earlier 22:28 run, median slow difference was 1.38 px and projected jitter was 1.76 px (previous replay 1.39 and 1.73 px).
+
+**Limits.** B was idle during the missed passes, so the log cannot measure how soon stereo would lock with the new detector. An offline simulation with A detections available, 19/4 ms initial A/B delays, 8 ms band delay, 4/9% random A/B misses and 30 seeds per speed estimated a median 50 ms from first exposure to a prediction within 10 A pixels at both 5.2 and 6.5 m/s (previously 76 and 77 ms). This needs a live check. The galvo may also reach only part of the image. At an assumed 2.1 m depth, the first two recovered positions on the 51.769 s throw fall outside the configured voltage range and the third falls inside. The limits and calibration are unchanged.
+
+To compare the detectors with identical edge handling, read the first three output columns as sequence, original candidate count and new candidate count. The stereo replay uses the original camera lines separately.
+
+```sh
+d=recordings/track_20261216_230405
+cc -O3 -Wall -o /tmp/det3_snap tools/track/det3_snap.c -lm
+/tmp/det3_snap -s "$d"/*_acam.snap > /tmp/throws.txt
+awk '$1 >= 9708 && $1 <= 9733' /tmp/throws.txt
+python3 -B tools/track/replay_dual.py "$d"/*.csv --calib "$d/recal_20261216_230439" --score
+python3 -B tools/track/test_dual.py
+```
+
+## Between-frame prediction and rebounds, 2026-12-16 23:37
+
+In `recordings/track_20261216_233719`, the 2.5 ms limit only allowed an aim after a camera poll. Even moves labelled as coasting waited for a frame. Within each track, the intervals between polls with moves had median 3.29 ms and p95 6.00 ms, including tracking gaps. The CSV records the read time of the poll. It lacks a separate write timestamp.
+
+**Command timing.** `follow3d_dual.AimLoop` now wakes the camera wait at the next command deadline. The same loop handles camera arrivals and timer wakes. Pending frames are fused first. A timeout predicts from the last filter state without advancing the filter or counting a camera miss. The nominal period is 1,500 µs, configurable with `--aim-us`. Busy batches can delay a deadline. Missed ticks are skipped, with no catch-up burst.
+
+The target time includes the estimated solve and write time, the measured mirror delay (0.95 ms here) and half the nominal period by default. The estimate follows actual solve and write durations. Both cameras still need accepted observations within 25 ms of the target time. The voltage limits, deadband, jump guard and startup calibration are unchanged. The normal laser mode is still always on, including when writes stop.
+
+Every tracking write now also goes to `<run>_moves.tsv`. The columns give prediction start, write completion, predicted target time, newest filter time (all monotonic µs), a flag for writes without a new frame, the predicted X/Y/Z in mm and the two commanded voltages. The original CSV stays one row per camera frame. Use the TSV for write counts and intervals.
+
+**Bounces.** Near 21.014 s, B began following the rebound while the filter continued at roughly −8 m/s horizontally. The old track ended after 20 rejected B frames. The revised filter looks for two B detections reversing the incoming motion and checks the new trajectory against A at A's exposure time. It uses the recent stereo depth, estimates the new transverse velocity and restarts the acceleration estimate. In replay it reversed on the 21.021 s B frame. There were nine such corrections. The eight samples labelled slow in the recording's README were close to reversals at 16.94 and 31.24 s. The net displacement over 40 ms was small despite substantial motion.
+
+**False matches.** A person was visible at the right edge in A near 18.47 s. The original log shows four moves on that track and another two around 19.36 s, all at a voltage limit. The snapshots do not establish where the beam landed. Before the first aim of each track, require a plausible ball diameter in both cameras at the corrected depth. Allow 15–75 mm in A for partial and blurred detections and 20–65 mm in B for a nominal 40 mm ball. The check suppressed all six moves in replay. This heuristic cannot identify people or guarantee that a detection is the ball. Keep people out of the beam area.
+
+**What the measurements cover**
+
+- In a Pi 4B test using two stretches of recorded input with real-time scheduling and a simulated DAC, 432 of 982 writes occurred between camera polls. Median spacing was 1.60 ms and p95 was 2.65 ms for intervals under 30 ms. This test excluded live capture, actual I²C writes and full logging.
+- On 674 matched polls with nearby A observations, the median difference from A at each prediction's target time fell from 1.06 to 0.94 px and p95 from 42.65 to 4.81 px. This is the original frame-only `--score` comparison with revised fusion. TRACK time grew from 7.0 to 7.1 s, in 20 tracks instead of 22.
+- `--timing` isolates the effect of command scheduling with the revised fusion on both sides. It compares the projected point held at each later A detection, only when both schedules supplied a prediction within 10 ms. With 450 µs per frame, 600 µs solve/write time, half-period hold and 0.95 ms mirror delay, the 1,370 matched detections gave median 2.45 → 1.50 px and p95 12.29 → 8.77 px. On the 23:04 run with the 2.5 ms fallback, median was 2.58 → 1.97 px.
+- Both comparisons reuse the original searches. Neither measures laser hits. The timing model assumes a step at the midpoint of mirror response and omits voltage clipping. In the original recording 244 of 1,429 commands reached a configured voltage limit.
+
+```sh
+d=recordings/track_20261216_233719
+python3 -B tools/track/replay_dual.py "$d/follow3d_dual_20261216_233719" --calib "$d/recal_20261216_233752" --score --timing --delay-ms 0.95
+python3 -B tools/track/test_dual.py
+```
+
+## Fast acquisition and delayed frames, 2026-12-17 00:01
+
+For the throw in `IMG_3041.mov`, A frame 9222 arrived 5.9 ms after stereo confirmation, but its exposure preceded confirmation. The initial filter history discarded that observation. For fast candidates with a close stereo match, the history now starts at the preceding A observation and includes both B hits. A new, independent A measurement can anchor the track at its exposure time if it agrees with the trajectory, stereo depth and innovation checks. The ball-size and freshness requirements still apply.
+
+At the bounce a full-frame A observation arrived about 21 ms late. Keep up to ten B observations so A can corroborate the reversal at the correct time. For a delayed match, require a continuous B path over at least four observations. Use the actual A timestamp for expiry.
+
+The dual launcher now sets 3.1 ms and gain 200 for full-frame search. At 5,100 px/s this reduces motion smear from about 50 to 16 px. A simulated sweep on recorded backgrounds supported the change. Real noise and flicker need checking. FAST and spot settings are unchanged. Explicit acam exposure or gain options retain their prior behaviour. Pass `-- -E 0 -j 64` for the original full-frame settings.
+
+On the original camera lines, the first predicted mirror response moved from 57.2 to 42.9 ms after detection and the response to the rebound came 63.5 ms sooner. On the 23:37 run the median across 14 matched long tracks moved from 55.2 to 43.4 ms. Other recordings showed smaller gains. See `recordings/track_20261217_000103/README.md` and `check_throw.py` in the local recordings for timing assumptions and the coverage comparison.
+
 ## Open points, to check on the hardware
-1. **Pi 4B CPU:** with camera A capped at 400 fps the fusion takes ~72 % of a core (acam 25 %). Moving objects (more replays, galvo moves) not measured yet; watch the lines' `lag_us` in the CSV. Raising `--a-max-fps` needs a faster fusion.
+1. **Pi 4B CPU:** before the 22:28 replay changes, with camera A capped at 400 fps the fusion took ~72 % of a core (acam 25 %). Measure the new loop live, including galvo moves, and watch the lines' `lag_us` in the CSV. Raising `--a-max-fps` needs a faster fusion.
 2. **Band writes in the 1280×800 mode** (Deployment, step 3).
 3. **The switch:** done 2026-12-15 for the exposure: an increase lands one frame late, a decrease at once (Checks and fixes, 2026-12-15). Still open: the brightness check flags most FAST frames as settling under the evening lights (same section); watch `settling` in the 2 s line on the next tracking run.
 4. **The exposure-time model** (Time, above): done 2026-12-15, holds within ~15 µs.
@@ -260,5 +363,5 @@ Offline (`python tools/stereo/recal.py --check`, the 7x7 grid taken from the cam
 7. **The galvo zero:** done 2026-12-16, replaced by the start-of-run recalibration (above). Both suspicions held: acam's spot at 9.75 ms was always "too big", and fastcam's sweeping band rarely covered it. `--startup zero` still has both problems.
 11. **The galvo's horizontal axis** (DAC channel 1) changes zero and scale between runs (start-of-run recalibration, above).
 8. **Band policy** (camera B): compare the default with `-A`.
-9. **A moving ball:** everything above was measured on a still one.
+9. **A moving ball** — measure the physical spot and command intervals after the replay changes.
 10. **Pi 3B power** (undervoltage, above).

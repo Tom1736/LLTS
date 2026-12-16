@@ -4,7 +4,7 @@ and on the Pi 4B inside follow3d_dual.py.
 Cameras (roles; since 2026-12-08 camera A runs on the Pi 4B, camera B on the Pi 3B):
   A  acam.c on the Pi 4B (this Pi; the stereo calibration's camera B, Fusion(acam_cal="B")):
      1280x800 pixels. FAST: a band at 1 ms exposure, ~805 fps, following its own prediction;
-     SLOW (after 2 FAST misses, and for acquisition): whole frames at 100 fps, 9.75 ms exposure.
+     SLOW (after 2 FAST misses, and for acquisition): whole frames at 100 fps, 3.1 ms exposure.
      Each frame line says its rows (y0 h), exposure and mode (cmode).
   B  fastcam.c on the Pi 3B (the calibration's camera A): bands of the 640x400 mode at 400 fps
      (u_full = 2 u + 0.5), phase locked to the pulse; lines over the UART.
@@ -61,6 +61,8 @@ EXTRA = ("y0", "h", "gain", "trk", "tu", "tv", "tr", "unc", "miss", "since", "wx
 EXTRA_T = (int, int, float, int, float, float, float, int, int, float, int, int, int, int, int, int, int, float)
 EXTRA_D = (0, 0, 1.0, 0, -1.0, -1.0, 0.0, 0, 0, -1.0, 0, 0, 0, 0, 0, 0, 0, 0.0)
 MATCH_EDGE_US = 50_000       # the two Pis' edges are the same edge if their realtimes are this close
+DEFAULT_Q = 1e9              # white-jerk PSD (mm^2/s^5), see docs/dual-rate-pipeline.md
+AIM_US = 1500.0              # nominal command period, independent of camera arrivals
 EXPO_REF = 1000.0            # frame times are in the convention of a 1 ms exposure's timestamp
 # Measured optically 2026-12-14 (timing_check.py, laser dot on a 2 Hz sine, 4 runs): camera A's
 # SLOW frames (9.75 ms) are 1.73-2.05 ms later than "timestamp - (exposure - 1 ms) / 2" says, for
@@ -75,7 +77,8 @@ EXPO_REF = 1000.0            # frame times are in the convention of a 1 ms expos
 # SLOW frame -27..-54 us, the first FAST frames after SLOW within +-30 us; camera B +5..+18 us.
 # So no correction: SLOW_FIX_US 0 (kept as the place for one), remote offset 0.
 SLOW_FIX_US = 0.0
-SLOW_EXPO_US = 5000.0        # frames exposed longer than this are SLOW frames
+ACQUIRE_US = 3100.0         # dual full-frame search, 100 fps, gain register 200
+SLOW_EXPO_US = 2500.0        # frames exposed longer than this are SLOW frames
 
 
 def expo_shift(expo):
@@ -172,6 +175,36 @@ class ClockMap:
         return None if best is None else best[1] + fr["since"] + self.remote_offset_us
 
 
+def order_batch(batch, clock):
+    """Order one poll's (camera, frame) pairs by exposure time, without waiting
+    for another frame. acam is local. Its edges also date fastcam frames that
+    arrived in the same read. Earlier batches still use the EKF's late path."""
+    if len(batch) < 2:
+        return batch
+    for cam, fr in batch:
+        if cam == "A":
+            clock.add_local(fr)
+
+    def key(item):
+        cam, fr = item
+        ts = fr["ts"] if cam == "A" else clock.remote_time(fr)
+        return ts - expo_shift(fr["expo"]) if ts is not None else -math.inf
+
+    return sorted(batch, key=key)
+
+
+def tracking_codes(cal, angles, current, direction, travel=0.2):
+    """Blend the calibrated approach direction over travel volts of motion.
+    A full sign flip on a sub-pixel reversal adds 76 mV on the horizontal
+    channel. Measure travel relative to the last compensated command, so a
+    stationary target doesn't keep accumulating compensation. Commit the
+    returned direction only when the DAC is actually written."""
+    codes = cal.codes(*angles, direction)
+    side = [max(-1., min(1., direction[c] + 2 * (codes[c] - current[c]) / travel))
+            for c in (0, 1)]
+    return cal.codes(*angles, side), side
+
+
 class EKF:
     """Constant-acceleration EKF in 3D with view-ray measurements at their own times.
     State [p(3), v(3), a(3)] in mm, mm/s, mm/s^2; time in us. q: white-jerk PSD, mm^2/s^5."""
@@ -185,12 +218,15 @@ class EKF:
         self.hist = []               # (t, h, z, R, x after, P after), in time order
         self.base = None             # (t, x, P) before hist[0]
         self._fq = {}                # dt in us -> (F, Q): the frames come at a few fixed intervals
+        self._terms = None           # reuse the gate calculation for all blobs and the accepted update
         self._memo = None            # the last state_at: (source x, source t, t, x, P)
 
-    def reset(self, t, p, sp=30.0, sz=None, sv=3000.0, sa=3e4):
+    def reset(self, t, p, sp=30.0, sz=None, sv=3000.0, sa=3e4, velocity=None):
         self.t = t
         self.x = np.zeros(9)
         self.x[:3] = p
+        if velocity is not None:
+            self.x[3:6] = velocity
         sz = sp if sz is None else sz
         self.P = np.diag([sp * sp, sp * sp, sz * sz] + [sv * sv] * 3 + [sa * sa] * 3)
         self.n = 1
@@ -211,9 +247,11 @@ class EKF:
                     for k in range(3):
                         F[3 * i + k, 3 * j + k] = M[i][j]
                         Q[3 * i + k, 3 * j + k] = self.q * Qm[i][j]
-            if len(self._fq) > 512:
-                self._fq.clear()
-            fq = self._fq[key] = (F, Q)
+            # Bound the cache without periodically evicting the common
+            # inter-camera intervals in one burst.
+            fq = (F, Q)
+            if key <= 5000:
+                self._fq[key] = fq
         return fq
 
     def _pred(self, x, P, dt_us):
@@ -258,7 +296,10 @@ class EKF:
         k = p[2] / x[2] if x[2] > 0 else 1.0
         later = [e[:4] for e in self.hist if e[0] > t]
         later_n = self.n
-        x = np.concatenate([np.asarray(p, float), x[3:] * k])
+        # A grossly wrong initial pairing can multiply a noise-derived
+        # velocity tenfold. Relearn motion at the corrected depth instead.
+        motion = x[3:] * k if 0.5 <= k <= 2 else np.zeros(6)
+        x = np.concatenate([np.asarray(p, float), motion])
         self.reset(t, x[:3], sp=sp, sz=sz, sv=sv)
         self.x = x
         self.base = (t, self.x.copy(), self.P.copy())
@@ -273,34 +314,33 @@ class EKF:
         x = self.x
         return x[:3] + x[3:6] * dt + x[6:] * dt * dt / 2, x[3:6] + x[6:] * dt
 
-    @staticmethod
-    def innovation(x, P, h, z, R):
-        """h(p) -> (z_pred, H 2x3); returns (y, S, H9)."""
-        zp, H3 = h(x[:3])
-        H = np.zeros((2, 9))
-        H[:, :3] = H3
-        y = np.asarray(z, float) - zp
-        S = H @ P @ H.T + R
-        return y, S, H
-
-    @staticmethod
-    def _inv2(S):
+    def _measurement(self, x, P, h, R):
+        # Only position enters the observation. The prediction and covariance
+        # are identical for all candidates, and for the subsequent correction.
+        m = self._terms
+        if m is not None and m[0] is x and m[1] is P and m[2] is h and m[3] is R:
+            return m[4]
+        zp, H = h(x[:3])
+        PHt = P[:, :3] @ H.T
+        S = H @ PHt[:3] + R
         a, b, c, d = S[0, 0], S[0, 1], S[1, 0], S[1, 1]
-        det = a * d - b * c
-        return np.array([[d, -b], [-c, a]]) / det
+        inv = np.array([[d, -b], [-c, a]]) / (a * d - b * c)
+        terms = (zp, PHt, inv)
+        self._terms = (x, P, h, R, terms)
+        return terms
 
     def nis(self, t, h, z, R):
         st = self.state_at(t)
         if st is None:
             return math.inf, None
-        y, S, _ = self.innovation(st[0], st[1], h, z, R)
-        return float(y @ self._inv2(S) @ y), y
+        zp, _, inv = self._measurement(*st, h, R)
+        y = np.asarray(z, float) - zp
+        return float(y @ inv @ y), y
 
     def _apply(self, x, P, h, z, R):
-        y, S, H = self.innovation(x, P, h, z, R)
-        PHt = P @ H.T
-        K = PHt @ self._inv2(S)
-        x = x + K @ y
+        zp, PHt, inv = self._measurement(x, P, h, R)
+        K = PHt @ inv
+        x = x + K @ (np.asarray(z, float) - zp)
         P = P - K @ PHt.T
         return x, (P + P.T) / 2
 
@@ -308,27 +348,23 @@ class EKF:
         """Measurement z = h(p) + noise(R) at time t. Returns False if it is older than the history."""
         if self.n == 0:
             return False
-        if t >= self.t:
-            x, P = self.state_at(t)                  # usually the prediction nis() just made
-            self.x, self.P = self._apply(x, P, h, z, R)
-            self.t = t
-            self.hist.append((t, h, z, R, self.x.copy(), self.P.copy()))
-        else:
-            i = len(self.hist)
-            while i > 0 and self.hist[i - 1][0] > t:
-                i -= 1
-            st = (self.hist[i - 1][0], self.hist[i - 1][4], self.hist[i - 1][5]) if i else self.base
-            if st[0] > t:
-                return False
-            later = self.hist[i:]
-            del self.hist[i:]
-            tt, x, P = st
-            for (tm, hm, zm, Rm) in [(t, h, z, R)] + [e[:4] for e in later]:
-                x, P = self._pred(x, P, tm - tt)
-                x, P = self._apply(x, P, hm, zm, Rm)
-                tt = tm
-                self.hist.append((tm, hm, zm, Rm, x.copy(), P.copy()))
-            self.t, self.x, self.P = tt, x, P
+        st = self.state_at(t)  # also reuse the gate prediction for a late frame
+        if st is None:
+            return False
+        i = len(self.hist)
+        while i > 0 and self.hist[i - 1][0] > t:
+            i -= 1
+        later = self.hist[i:]
+        del self.hist[i:]
+        self.x, self.P = self._apply(*st, h, z, R)
+        self.t = t
+        # _pred and _apply always allocate new states. History can share them.
+        self.hist.append((t, h, z, R, self.x, self.P))
+        for tm, hm, zm, Rm, _, _ in later:
+            x, P = self._pred(self.x, self.P, tm - self.t)
+            self.x, self.P = self._apply(x, P, hm, zm, Rm)
+            self.t = tm
+            self.hist.append((tm, hm, zm, Rm, self.x, self.P))
         self.n += 1
         while self.hist and self.hist[0][0] < self.t - self.HIST_US:
             e = self.hist.pop(0)
@@ -340,7 +376,7 @@ class Fusion:
     """Mode machine + filter. on_a / on_b take parsed frame lines (B's on this clock already) and
     return commands [(cam, message)]; aim_point gives where to aim."""
 
-    def __init__(self, S, q=1e10, a_px=1.5, b_px=1.0, lost_runs=5, gate_nis=16.0, remote_offset_us=0.0,
+    def __init__(self, S, q=DEFAULT_Q, a_px=1.5, b_px=1.0, lost_runs=5, gate_nis=16.0, remote_offset_us=0.0,
                  depth=(200.0, 6000.0), init_gap=40.0, confirm_us=50_000, a_slow_us=10_000.0, a_age_us=25_000.0,
                  b_old_us=25_000.0, b_period_us=2_500.0, margin_a=20.0, hint_us=20_000, pred_a_us=4_000, reject_us=1_000_000,
                  confirm_frames=2, a_lost_us=60_000.0, b_lost_us=60_000.0, acam_cal="B", local="A",
@@ -359,7 +395,8 @@ class Fusion:
         self.a_slow, self.a_age, self.a_lost = a_slow_us, a_age_us, a_lost_us
         self.t_a_start = None        # TRACK start, for camera A's loss rule
         self.hint_us, self.pred_a_us, self.reject_us, self.confirm_frames = hint_us, pred_a_us, reject_us, confirm_frames
-        self.cand_hits = []          # CONFIRM: (t, P) of camera B frames that agreed
+        self.cand_vel = (0., 0.)     # acam pixels/us during confirmation
+        self.cand_hits = []          # CONFIRM: (t, P, pixel) of B frames that agreed
         # start of a track: speed / acceleration uncertainty (1 sigma, mm/s, mm/s^2), and the speed's
         # after camera A's first frame re-places the depth (reanchor)
         self.init_sv, self.init_sa, self.reanchor_sv = init_sv, init_sa, reanchor_sv
@@ -368,6 +405,8 @@ class Fusion:
         # view ray (gap < assoc_gap + assoc_mm_per_ms per ms between the frames, depth-scaled) if it is
         # at most assoc_us old. assoc_us = 0: off (the old rule, the filter's prediction alone)
         self.assoc_us, self.assoc_gap, self.assoc_mm_per_ms = assoc_us, assoc_gap, assoc_mm_per_ms
+        self.turn_samples = []       # recent rejected B observations during a possible bounce
+        self.pending_anchor = None   # (t, P) for a possible stereo correction outside the gate
         self.a_ref = None            # (t, u, v): camera A's newest blob of the object
         self.acam_cal = acam_cal
         self.a_px, self.b_px = a_px, b_px
@@ -378,6 +417,8 @@ class Fusion:
         self.rejected = []           # (uA, vA, until)
         self.fails = []              # (uA, vA, count, last time): spots whose candidates keep failing
         self.last_hint = {"A": -1e18, "B": -1e18}
+        self.ball_size_ok = False
+        self.b_area = 0
         self.t_meas = None           # last accepted measurement (us)
         self.n_A = self.n_B = 0      # accepted measurements since the filter started
         self.t_a_used = None         # camera A's last accepted measurement (us): the depth's age
@@ -391,10 +432,11 @@ class Fusion:
         cal = {"A": (self._h_calA, S.KA, S.dA), "B": (self._h_calB, S.KB, S.dB)}
         self._hA, self.KA_, self.dA_ = cal[self.acam_cal]                 # camera A's (acam's) model
         self._hB, self.KB_, self.dB_ = cal["B" if self.acam_cal == "A" else "A"]
+        self.dist_a, self.dist_b = self.dA_.tolist(), self.dB_.tolist()
         fA, fB = float(self.KA_[1, 1]), float(self.KB_[1, 1])
         self.RA = np.eye(2) * (self.a_px / fA) ** 2
         self.RB = np.eye(2) * (2 * self.b_px / fB) ** 2     # b_px in 640x400 px
-        self.expo_A = 9750.0
+        self.expo_A = self.slow_expo = ACQUIRE_US
         self.last_b = None
         self.last_a_t = None         # camera A's last frame timestamp on this clock
         self.a_fast = 1250.0         # camera A's fast-mode frame period (us), from its frames
@@ -445,12 +487,23 @@ class Fusion:
         uA, vA, uB, vB = self.S.project(np.asarray(P, float))
         return (uA, vA), (uB, vB)
 
+    def _pixel(self, cam, P):
+        # stereo.project vectorises over point clouds. Here we need one
+        # distorted pixel in just one camera, often four times per search.
+        if cam == self.acam_cal:
+            x, y, z = map(float, P)
+        else:
+            x, y, z = map(float, self.Rt @ (P - self.tvec))
+        if z == 0:
+            return math.nan, math.nan
+        if cam == "A":
+            return stereo.distort(x / z, y / z, self.KA_, self.dist_a)
+        u, v = stereo.distort(x / z, y / z, self.KB_, self.dist_b)
+        return (u - 0.5) / 2, (v - 0.5) / 2
+
     def project(self, P):
-        """3D point (or N x 3) -> camera A (acam) pixel 1280x800 and camera B (fastcam) pixel 640x400."""
-        a, b = self._cal_px(P)
-        if self.acam_cal == "B":
-            a, b = b, a
-        return (float(a[0][0]), float(a[1][0])), ((float(b[0][0]) - 0.5) / 2, (float(b[1][0]) - 0.5) / 2)
+        """3D point -> acam (1280x800) and fastcam (640x400) pixels."""
+        return self._pixel("A", P), self._pixel("B", P)
 
     def pred_px(self, cam, t):
         """Where the filter puts the object at time t in camera cam's pixels (A 1280x800, B 640x400),
@@ -458,8 +511,7 @@ class Fusion:
         st = self.ekf.state_at(t) if self.ekf.n else None
         if st is None:
             return None
-        a, b = self.project(st[0][:3])
-        return a if cam == "A" else b
+        return self._pixel(cam, st[0][:3])
 
     def ray_in_b(self, uA, vA, z0=None, z1=None):
         """Camera A pixel's view ray over the depth range (or z0..z1 mm) as a segment in camera B (640x400)."""
@@ -497,6 +549,8 @@ class Fusion:
         self.mode = ACQUIRE
         self.cand = None
         self.a_ref = None
+        self.pending_anchor = None
+        self.turn_samples.clear()
         self.ekf.n = 0
         self.runs_missed = {"A": 0, "B": 0}
         self.row["event"] = why
@@ -542,6 +596,140 @@ class Fusion:
                 best = (i, n)
         return best
 
+    def _candidate_at(self, t):
+        u, v, t0, _ = self.cand
+        du, dv = self.cand_vel
+        dt = min(30000., max(-10000., t - t0))
+        return u + du * dt, v + dv * dt
+
+    def _acquisition_speed(self):
+        # Plausible image speed (px/us) for the exposure. The shorter
+        # full-frame exposure retains the fast, outer part of the throw.
+        return .007 if SLOW_EXPO_US < self.slow_expo < 4500 else .005
+
+    def _follow_candidate(self, t, now, cands):
+        """Keep the A ray moving while B puts its band on the ball. Never
+        extend the original deadline or count an A frame as confirmation."""
+        u, v, t0, until = self.cand
+        dt = t - t0
+        if not cands or not 2000 <= dt <= 30000:
+            return []
+        pu, pv = self._candidate_at(t)
+        x, y = min(cands, key=lambda xy: math.hypot(xy[0] - pu, xy[1] - pv))
+        moving = self.cand_vel != (0., 0.)
+        # First displacement may be large (25-35 px per 10 ms in the throws).
+        # Once moving, associate in a smaller window about the extrapolation.
+        speed = .0015 if moving else self._acquisition_speed()
+        if math.hypot(x - pu, y - pv) > 8 + speed * dt:
+            return []
+        du, dv = (x - u) / dt, (y - v) / dt
+        self.cand = (x, y, t, until)
+        if math.hypot(x - u, y - v) < max(4., 0.0005 * dt):
+            self.cand_vel = (0., 0.)
+            return []
+        self.cand_vel = (du, dv)
+        # B's band takes two frames to move. In parallel, let acam start
+        # its short-exposure search; aiming still requires stereo and ready().
+        seg = self.ray_in_b(*self._candidate_at(now + 2 * self.b_period))
+        out = [("B", "line %.1f %.1f %.1f %.1f 14.0" % seg)]
+        if not moving:
+            ax, ay = self._candidate_at(t + self.a_slow)
+            out.append(("A", f"pred {ax:.1f} {ay:.1f} 48 48"))
+        return out
+
+    def _candidate_velocity(self, t, P):
+        """Initial transverse velocity at the stereo depth. Leave radial
+        velocity for the filter to learn from subsequent measurements."""
+        if self.cand_vel == (0., 0.):
+            return None
+        u, v = self._candidate_at(t)
+        du, dv = self.cand_vel
+        z = np.array(self.zA(u, v))
+        dz = np.array(self.zA(u + du * 1000, v + dv * 1000)) - z
+        ray_rate = np.array([dz[0], dz[1], 0.]) * 1000
+        if self.acam_cal == "A":
+            return ray_rate * P[2]
+        return self.Rt.T @ ray_rate * (self.Rt @ (P - self.tvec))[2]
+
+    def _consistent(self, previous, t, P):
+        if previous is None:
+            return False
+        dt = t - previous[0]
+        scale = max(1., P[2] / 1000.)
+        return 0 < dt <= 4 * self.b_period and np.linalg.norm(P - previous[1]) <= 30 * scale + 3 * dt / 1000
+
+    def _bounce(self, t, uv):
+        """Two B observations moving back along a fast track, corroborated by
+        A at its own exposure time. Relearn velocity after impact. Simply
+        replacing position keeps extrapolating through the wall."""
+        samples = self.turn_samples
+        if samples and not 0 < t - samples[-1][0] <= 10000:
+            samples.clear()
+        samples.append((t, uv))
+        del samples[:-10]
+        if (len(samples) < 2 or self.a_ref is None or self.n_A < 3 or self.n_B < 3
+                or not self.ball_size_ok or self.t_b_used is None or t <= self.t_b_used or t < self.ekf.t):
+            return False
+        ta, ua, va = self.a_ref
+        t0, uv0 = samples[-2]
+        if ta < t0 - 6000:
+            # A full-frame observation can be ~20 ms late. Require the
+            # intervening B observations to describe one continuous path.
+            t0, uv0 = min(samples[:-1], key=lambda s: abs(s[0] - ta))
+            if (len(samples) < 4 or t0 > samples[-4][0] or abs(ta - t0) > self.b_period
+                    or t - ta > self.a_age):
+                return False
+            for ti, (xi, yi) in samples[:-1]:
+                if ti > t0:
+                    w = (ti - t0) / (t - t0)
+                    if math.hypot(xi - uv0[0] - w * (uv[0] - uv0[0]),
+                                  yi - uv0[1] - w * (uv[1] - uv0[1])) > 2:
+                        return False
+        elif t - self.t_b_used > self.a_age:
+            return False
+        dt = t - t0
+        if not (1500 <= dt <= 25000 and t0 - self.t_b_used <= 25000 and t0 - 6000 <= ta <= t + 4000):
+            return False
+        # Compare motion in B's image plane. At least 2 px of reversed
+        # motion, with plausible travel from the last accepted position.
+        u, v = uv
+        du, dv = u - uv0[0], v - uv0[1]
+        if math.hypot(du, dv) < 2:
+            return False
+        p, _ = self.ekf.at(t)
+        u1, v1 = self._pixel("B", p)
+        u0, v0 = self._pixel("B", self.ekf.at(t0)[0])
+        if (du * (u1 - u0) + dv * (v1 - v0) >= 0 or math.hypot(u1 - u0, v1 - v0) < 2
+                or math.hypot(u - u1, v - v1) > 8 + .006 * (t - self.t_b_used)):
+            return False
+        # During the few ms around a bounce, keep the last stereo depth.
+        # A second triangulation with unsynchronised pixels corrupts depth.
+        origin = self.tvec if self.acam_cal == "A" else np.zeros(3)
+        rot = self.Rt.T if self.acam_cal == "A" else np.eye(3)
+        z = (rot.T @ (p - origin))[2]
+        x, y = self.zB(u, v)
+        x0, y0 = self.zB(*uv0)
+        pos = origin + rot @ np.array([x, y, 1.]) * z
+        vel = rot @ np.array([x - x0, y - y0, 0.]) * (z * 1e6 / dt)
+        if not self.depth[0] <= pos[2] <= self.depth[1] or np.linalg.norm(vel) > 15000:
+            return False
+        a_pos = pos + vel * ((ta - t) / 1e6)
+        ax, ay = self._pixel("A", a_pos)
+        if math.hypot(ax - ua, ay - va) > 10:
+            return False
+        k = max(1., pos[2] / 1000.)
+        start = min(ta, t)
+        self.ekf.reset(start, a_pos if ta <= t else pos, sp=4 * k, sz=12 * k * k,
+                       sv=self.reanchor_sv, sa=self.init_sa, velocity=vel)
+        self.ekf.add(ta, self._hA, self.zA(ua, va), self.RA)
+        self.t_a_used = ta
+        self.runs_missed["A"] = 0
+        self.pending_anchor = None
+        self.turn_samples.clear()
+        self.stats["bounces"] = self.stats.get("bounces", 0) + 1
+        self.row["event"] = "bounce from cameras A + B"
+        return True
+
     def on_b(self, fr, now):
         """A camera B (fastcam) frame. Returns commands."""
         out = []
@@ -565,6 +753,8 @@ class Fusion:
             ref = self.a_ref if (self.assoc_us > 0 and self.a_ref is not None
                                  and abs(t - self.a_ref[0]) <= self.assoc_us) else None
             anchor = None
+            previous = self.pending_anchor
+            self.pending_anchor = None
             if ref is not None:
                 # only candidates on camera A's view ray of the object count
                 za = self.zA(ref[1], ref[2])
@@ -583,7 +773,13 @@ class Fusion:
                         # filter's (a blob of something else in the same rows gives another depth)
                         st = self.ekf.state_at(t)
                         if st is not None and abs(P[2] - st[0][2]) <= 0.25 * st[0][2]:
-                            anchor = P
+                            # A single distractor on the epipolar line can
+                            # otherwise replace a good track for one frame.
+                            # Require the same consistency as initial confirmation.
+                            if self._consistent(previous, t, P):
+                                anchor = P
+                            else:
+                                self.pending_anchor = (t, P)
                         else:
                             i, n = None, math.inf
                 elif zs:
@@ -592,6 +788,16 @@ class Fusion:
                 i, n = self._pick(t, self._hB, self.RB, zs) if zs else (None, math.inf)
             ok = i is not None and (n < self.gate or anchor is not None)
             self.row.update(uv=cands[i] if i is not None else None, nis=n)
+            bounced = False
+            if ok and anchor is None:
+                self.turn_samples.clear()
+            elif fr["trk"] == 1 and cands:
+                j = min(range(len(cands)), key=lambda j: math.hypot(cands[j][0] - fr["tu"], cands[j][1] - fr["tv"]))
+                u, v = cands[j]
+                if math.hypot(u - fr["tu"], v - fr["tv"]) <= max(8., 2 * fr["tr"]) and self._bounce(t, (u, v)):
+                    i, ok, anchor = j, True, None
+                    self.row["uv"] = cands[j]
+                    bounced = True
             if anchor is not None:
                 kk = max(1.0, anchor[2] / 1000.0)
                 ok = self.ekf.reanchor(t, anchor, sp=5.0 * kk, sz=30.0 * kk * kk, sv=self.reanchor_sv)
@@ -603,6 +809,10 @@ class Fusion:
                 self.stats["b_used"] += 1
                 self.n_B += 1
                 self.t_b_used = max(self.t_b_used or t, t)
+                if t == self.t_b_used:
+                    self.b_area = fr["cands"][i][2]
+                if bounced:
+                    out += self._pred_a(now, slow=not self.last_a_fast)
                 self.t_meas = max(self.t_meas or t, t)
                 # camera B should follow this blob
                 u, v = cands[i]
@@ -624,40 +834,54 @@ class Fusion:
                     self.last_hint["B"] = now
                     out.append(("B", "line %.1f %.1f %.1f %.1f %.1f" % (*seg, 12.0)))
                 elif self.depth[0] <= P[2] <= self.depth[1]:
-                    _, (u, v) = self.project(P)
+                    u, v = self._pixel("B", P)
                     self.last_hint["B"] = now
                     out.append(("B", f"hint {u:.1f} {v:.1f} 12.0"))
         elif self.mode == CONFIRM:
-            uA, vA, tA, until = self.cand
-            za = self.zA(uA, vA)
+            uA, vA, _, until = self.cand
+            za = self.zA(*self._candidate_at(t))
             best = None
-            for u, v in cands:
+            for u, v, area in fr["cands"]:
                 P, gap = self.triangulate(za, self.zB(u, v))
                 scale = max(1.0, P[2] / 1000.0)
                 if self.depth[0] <= P[2] <= self.depth[1] and gap < self.init_gap * scale and (best is None or gap < best[1]):
-                    best = (P, gap, (u, v))
+                    best = (P, gap, (u, v), area)
             if best is not None:
-                P, gap, (u, v) = best
+                P, gap, (u, v), area = best
                 # the same 3D point (within what the object can move) in confirm_frames camera B
                 # frames in a row: a single blob that happens to lie on the view ray doesn't start it
-                scale = max(1.0, P[2] / 1000.0)
-                prev = self.cand_hits[-1] if self.cand_hits else None
-                if prev is not None and (t - prev[0] > 4 * self.b_period or
-                                         np.linalg.norm(P - prev[1]) > 30 * scale + 3.0 * (t - prev[0]) / 1000):
+                if self.cand_hits and not self._consistent(self.cand_hits[-1], t, P):
                     self.cand_hits = []
-                self.cand_hits.append((t, P))
+                self.cand_hits.append((t, P, (u, v)))
             if best is not None and len(self.cand_hits) >= self.confirm_frames:
-                P, gap, (u, v) = best
+                P, gap, (u, v), area = best
                 # sideways the two rays pin it down; the depth comes from frames up to confirm_us
                 # apart, so start it loose (a loose sideways start let random camera A blobs in)
                 k = max(1.0, P[2] / 1000.0)
-                self.ekf.reset(t, P, sp=5.0 * k, sz=60.0 * k * k, sv=self.init_sv, sa=self.init_sa)
+                velocity = self._candidate_velocity(t, P)
+                # A's next acquisition frame is often already exposed but
+                # still in readout. Start history at the preceding A ray
+                # so it can anchor depth at its actual exposure time.
+                start, pos = t, P
+                if (velocity is not None and math.hypot(*self.cand_vel) >= .0015
+                        and 0 < t - self.cand[2] <= self.a_age and gap <= 5 * k):
+                    start = self.cand[2]
+                    pos = P - velocity * ((t - start) / 1e6)
+                self.ekf.reset(start, pos, sp=5.0 * k, sz=60.0 * k * k, sv=self.init_sv, sa=self.init_sa,
+                               velocity=velocity)
+                if start < t:
+                    self.ekf.add(start, self._hA, self.zA(uA, vA), self.RA)
+                    for tb, _, pixel in self.cand_hits[:-1]:
+                        if start <= tb < t:
+                            self.ekf.add(tb, self._hB, self.zB(*pixel), self.RB)
                 self.ekf.add(t, self._hB, self.zB(u, v), self.RB)
                 self.mode = TRACK
                 self.runs_missed = {"A": 0, "B": 0}
                 self.n_A, self.n_B = 0, 1
                 self.t_a_used = None
                 self.t_b_used = t
+                self.ball_size_ok = False
+                self.b_area = area
                 self.t_a_start = t
                 self.t_meas = t
                 self.stats["confirm_ok"] += 1
@@ -665,7 +889,7 @@ class Fusion:
                 out.append(("B", "track"))
                 out.append(("B", f"hint {u:.1f} {v:.1f} {max(fr['tr'], 6.0):.1f}"))
                 out += self._pred_a(t)
-            elif best is None and now > until:
+            elif now > until:
                 self._reject(uA, vA, now)
                 self._to_acquire(out, "candidate not confirmed by camera B")
         return out
@@ -673,11 +897,11 @@ class Fusion:
     def _pred_a(self, t_ref, slow=True):
         """'pred' for camera A: the filter at the middle of exposure of camera A's first frame after
         t_ref (the time the command gets there), projected, with a 3 sigma window. slow: that frame
-        is a slow-mode frame (whole frame, 100 fps, ~10 ms exposure), else a fast band frame."""
+        is a slow-mode frame (whole frame, 100 fps, full height), else a fast band frame."""
         if self.ekf.n == 0 or self.last_a_t is None:
             return []
         period = self.a_slow if slow else self.a_fast
-        expo = self.expo_A if slow == (not self.last_a_fast) else (9750.0 if slow else 1000.0)
+        expo = self.expo_A if slow == (not self.last_a_fast) else (self.slow_expo if slow else 1000.0)
         t_next = self.last_a_t + period
         if t_next < t_ref:
             t_next += period * math.ceil((t_ref - t_next) / period)
@@ -688,13 +912,13 @@ class Fusion:
         p = x[:3]
         if not self.depth[0] <= p[2] <= self.depth[1]:
             return []
-        (u, v), _ = self.project(p)
+        u, v = self._pixel("A", p)
         # projected 3 sigma: finite-difference Jacobian of the projection (1 mm steps)
         J = np.zeros((2, 3))
         for k in range(3):
             dp = p.copy()
             dp[k] += 1.0
-            (u2, v2), _ = self.project(dp)
+            u2, v2 = self._pixel("A", dp)
             J[:, k] = (u2 - u, v2 - v)
         C = J @ Pc[:3, :3] @ J.T
         vel = J @ x[3:6]                                     # px/s
@@ -730,6 +954,8 @@ class Fusion:
         t = self.frame_t(fr, "A")
         if t is not None:
             self.expo_A = fr["expo"] or self.expo_A
+            if fr["h"] >= 800 and self.expo_A > SLOW_EXPO_US:
+                self.slow_expo = self.expo_A
         cands = [(u, v) for u, v, _ in fr["cands"]]
         self.row = dict(cam="A", t=t, n=len(cands), uv=None, nis=math.nan, used=0)
         if t is None:
@@ -753,17 +979,38 @@ class Fusion:
                 zb = self._hB(st[0][:3])[0]
                 best = None
                 for (u, v) in cands:
+                    # A background blob on the same row can triangulate at
+                    # a very different depth. Keep a moving start on its path.
+                    if self.cand_vel != (0., 0.) and self.cand is not None:
+                        dt = t - self.cand[2]
+                        if math.hypot(u - self.cand[0], v - self.cand[1]) > 12 + self._acquisition_speed() * abs(dt):
+                            continue
+                    if t < self.t_a_start:
+                        # Require a new, timely observation along the
+                        # candidate path. Never reuse the initiating blob.
+                        if (t <= self.cand[2] or now - t >= self.a_age or
+                                math.dist((u, v), self._candidate_at(t)) > 10):
+                            continue
                     P, gap = self.triangulate(self.zA(u, v), zb)
+                    if t < self.t_a_start and abs(P[2] - st[0][2]) > .15 * st[0][2]:
+                        continue
                     k = max(1.0, P[2] / 1000.0)
                     if self.depth[0] <= P[2] <= self.depth[1] and gap < self.init_gap * k and (best is None or gap < best[1]):
                         best = (P, gap, (u, v))
                 if best is not None:
                     P, gap, uv = best
                     k = max(1.0, P[2] / 1000.0)
-                    ok = self.ekf.reanchor(t, P, sp=5.0 * k, sz=30.0 * k * k, sv=self.reanchor_sv)
+                    if t < self.t_a_start:
+                        # Keep the later B observations, replayed in order.
+                        z = self.zA(*uv)
+                        n, _ = self.ekf.nis(t, self._hA, z, self.RA)
+                        ok = n < self.gate and self.ekf.add(t, self._hA, z, self.RA)
+                    else:
+                        ok = self.ekf.reanchor(t, P, sp=5.0 * k, sz=30.0 * k * k, sv=self.reanchor_sv)
                     if ok:
                         self.n_A = 1
                         self.t_a_used = t
+                        self.t_meas = max(self.t_meas or t, t)
                         self.stats["a_used"] += 1
                         self.row.update(uv=uv, used=1, event=f"depth from camera A: {P[2]:.0f} mm (gap {gap:.1f} mm)")
             self._run("A", ok, out, t)
@@ -793,6 +1040,8 @@ class Fusion:
             # no camera B frame ended it (camera B silent or off this clock): don't wait forever
             self._reject(self.cand[0], self.cand[1], now)
             self._to_acquire(out, "candidate not confirmed: no camera B frames")
+        elif self.mode == CONFIRM:
+            out += self._follow_candidate(t, now, cands)
         elif self.mode == ACQUIRE:
             self.rejected = [r for r in self.rejected if r[2] > now]
             if fr["cmode"] in (1, 0) and cands:
@@ -801,6 +1050,7 @@ class Fusion:
                     uA, vA = ok[0]                    # darkest first
                     self.cand = (uA, vA, t, now + self.confirm_us)
                     self.cand_hits = []
+                    self.cand_vel = (0., 0.)
                     self.mode = CONFIRM
                     self.stats["acq"] += 1
                     seg = self.ray_in_b(uA, vA)
@@ -816,12 +1066,27 @@ class Fusion:
                 j = int(np.argmin(dd))
                 if dd[j] <= max(12.0, 2 * max(fr["tr"], 8.0)):
                     ref = cands[j]
+            if self.row.get("used") and not self.ball_size_ok and self.t_b_used is not None:
+                area = fr["cands"][cands.index(ref)][2]
+                self.ball_size_ok = abs(t - self.t_b_used) <= self.a_age and self._ball_size(area, self.b_area)
             if ref is not None:
                 self.a_ref = (t, float(ref[0]), float(ref[1]))
         if self.mode == TRACK and self.t_b_used is not None and t - self.t_b_used > self.b_lost:
             # camera B silent (stopped, or its lines lost): camera A alone doesn't hold the depth
             self._to_acquire(out, f"lost: no camera B measurement for {self.b_lost / 1000:.0f} ms")
         return out
+
+    def _ball_size(self, area_a, area_b):
+        """Rough equivalent diameters in mm at the corrected stereo depth.
+        Allow partial dark centres and long-exposure streaks in A. B has
+        half-resolution pixels and a short exposure. Confirm size once
+        per track so brief changes in the reflection do not interrupt it."""
+        z = self.ekf.x[2]
+        if area_a <= 0 or area_b <= 0:
+            return False
+        da = 2 * math.sqrt(area_a / math.pi) * z / self.KA_[1, 1]
+        db = 4 * math.sqrt(area_b / math.pi) * z / self.KB_[1, 1]
+        return 15 <= da <= 75 and 20 <= db <= 65
 
     def ready(self, sd_lat=10.0, sd_depth=25.0):
         """Enough to aim: tracking, camera A agreed within the last a_age_us (only
@@ -832,17 +1097,23 @@ class Fusion:
         camera A has confirmed it, or it is dropped after lost_runs camera A frames."""
         if not (self.mode == TRACK and self.ekf.n >= 3 and self.n_A >= 1 and self.t_a_used is not None):
             return False
+        if not self.ball_size_ok:
+            return False
         if self.ekf.t - self.t_a_used > self.a_age + expo_shift(self.expo_A):
             return False
         x, P = self.ekf.x, self.ekf.P
         k = max(1.0, x[2] / 1000.0)
         return max(P[0, 0], P[1, 1]) < (sd_lat * k) ** 2 and P[2, 2] < (sd_depth * k * k) ** 2
 
-    def aim_point(self, t_aim, coast_us=30_000):
+    def aim_point(self, t_aim, coast_us=30_000, predict=True):
         """Filter position at t_aim, or None (not tracking, coasting too long, out of range)."""
-        if not self.ready() or self.t_meas is None or t_aim - self.t_meas > coast_us + 20_000:
+        if not self.ready() or self.t_meas is None or t_aim - self.t_meas > coast_us:
             return None
-        P, _ = self.ekf.at(t_aim)
+        # A fresh update from just one camera cannot fix depth. Check both
+        # against the time the command will show, including any queue delay.
+        if self.t_b_used is None or t_aim - min(self.t_a_used, self.t_b_used) > self.a_age:
+            return None
+        P = self.ekf.at(t_aim)[0] if predict else self.ekf.x[:3]
         if not self.depth[0] <= P[2] <= self.depth[1]:
             return None
         return P

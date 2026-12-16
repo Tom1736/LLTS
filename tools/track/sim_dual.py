@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
 """Offline test of dual_core.Fusion in the deployed layout: camera A (acam.c on the Pi 4B, the
-calibration's camera B: 1280x800, fast band frames at 1 ms exposure, ~805 fps; after 2 misses in a
-row, or for acquisition, whole frames at 100 fps and ~9.75 ms exposure until it finds the object
+calibration's camera B: 1280x800, fast band frames at 1 ms exposure, 400 fps; after 2 misses in a
+row, or for acquisition, whole frames at 100 fps and ~3.1 ms exposure until it finds the object
 again) gives the clock; camera B (fastcam.c on the Pi 3B, the calibration's camera A: 640x400 bands,
-400 fps, 1 ms) sends its lines over the UART and is mapped through the reference pulse. Both
+300 fps, 1 ms) sends its lines over the UART and is mapped through the reference pulse. Both
 cameras' timing, line delays, missed detections, distractor blobs and an occlusion (the ball
 disappears, so the system must lose it, acquire it in camera A's slow mode and confirm it in camera
 B). Prints the aim error at the moment the galvo command would show, aiming as follow3d_dual.py does
-(every --aim-us on whatever frame comes; t_aim = now + DAC write + D + hold x aim period), and the
+(every --aim-us, including between frames; t_aim = now + DAC write + D + hold x aim period), and the
 fusion's CPU time per camera line on this machine.
 
-usage: sim_dual.py [--seconds 6] [--seed 1] [--calib calib/galvo-2026-12-14-fast] [--a-offset-err-us 0]
-                   [--a-fast-us 1251] [--a-miss 0.05] [--a-noise 0.7] [--b-noise 0.3]
+usage: sim_dual.py [--seconds 6] [--seed 1] [--calib calib/galvo-2026-12-15d-fast] [--a-offset-err-us 0]
+                   [--a-fast-us 2500] [--a-miss 0.05] [--a-noise 0.7] [--b-noise 0.3]
 """
 import argparse
 import heapq
@@ -28,13 +28,20 @@ sys.path.insert(0, HERE)
 import dual_core as dc  # noqa: E402
 
 LINE_US = 1530 / 192.0
-EXPO_B, B_PERIOD = 1000.0, 2500.0
+EXPO_B = 1000.0
 EXPO_A_FAST = 126 * LINE_US                 # 1 ms
-EXPO_A_SLOW = 1224 * LINE_US                # 9.75 ms: the most 100 fps allows (VTS 1254 - 30)
+EXPO_A_SLOW = round(dc.ACQUIRE_US / LINE_US) * LINE_US
 A_SLOW = (1254 + 0.95) * LINE_US            # 10.0 ms
 A_SLOW_LAT, A_FAST_LAT = 3000.0, 500.0      # camera A (local) line arrives this long after the frame timestamp
 B_LAT = 2000.0                              # camera B (Pi 3B): processing + the UART
 PI_OFFSET = 0.0                             # the Pi 3B's frames on the Pi 4B's clock (dual_core.ClockMap)
+
+
+def slow_ball(t_us):
+    """Short range, around the median depth of the 22:28 recording."""
+    t = t_us / 1e6
+    return np.array([75 * math.sin(2 * math.pi * 0.45 * t) - 50,
+                     40 * math.cos(2 * math.pi * 0.6 * t), 580 + 20 * math.sin(2 * math.pi * 0.3 * t)])
 
 
 def ball(t_us):
@@ -43,11 +50,11 @@ def ball(t_us):
                      1900 + 500 * math.sin(2 * math.pi * 0.25 * t)])
 
 
-def line(seq, ts, cands, locked, edge, since, expo, cmode=0, tr=8.0, h=400, miss=0, trk=1, tu=-1.0, tv=-1.0):
+def line(seq, ts, cands, locked, edge, since, expo, cmode=0, tr=8.0, h=400, miss=0, trk=1, tu=-1.0, tv=-1.0, area=300):
     """A frame line in acam/fastcam layout."""
     s = f"{seq} {int(ts)} -1 -1 0 0 -1 -1 1 500 {locked} {edge} 0 0.0 {len(cands)}"
     for u, v in cands:
-        s += f" {u:.2f} {v:.2f} 300"
+        s += f" {u:.2f} {v:.2f} {area}"
     s += f" 0 {h} 1.0 {trk} {tu:.2f} {tv:.2f} {tr} 0 {miss} {since:.0f} 0 0 0 0 0 {cmode} 0 {expo:.0f}"
     return s
 
@@ -108,19 +115,26 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--seconds", type=float, default=6.0)
     ap.add_argument("--seed", type=int, default=1)
-    ap.add_argument("--calib", default="calib/galvo-2026-12-14-fast")
+    ap.add_argument("--calib", default="calib/galvo-2026-12-15d-fast")
     ap.add_argument("--a-offset-err-us", type=float, default=0.0, help="error in the A clock offset the fusion assumes")
-    ap.add_argument("--aim-us", type=float, default=2500, help="aim at most this often (follow3d_dual --aim-us)")
+    ap.add_argument("--aim-us", type=float, default=dc.AIM_US, help="prediction period (follow3d_dual --aim-us)")
     ap.add_argument("--hold", type=float, default=0.5, help="aim this many aim periods after the command shows")
-    ap.add_argument("--a-fast-us", type=float, default=(156 + 0.95) * LINE_US, help="camera A's fast frame period")
+    ap.add_argument("--slow", action="store_true", help="slow movement at 580 mm instead of 1.4-2.4 m")
+    ap.add_argument("--q", type=float, default=dc.DEFAULT_Q)
+    ap.add_argument("--fps", type=float, default=300., help="camera B frame rate")
+    ap.add_argument("--a-fast-us", type=float, default=2500., help="camera A's fast frame period")
     ap.add_argument("--a-miss", type=float, default=0.05, help="camera A: chance to miss a visible ball per frame")
     ap.add_argument("--a-noise", type=float, default=0.7, help="camera A blob noise, 1280x800 px")
     ap.add_argument("--b-noise", type=float, default=0.3, help="camera B blob noise, 640x400 px")
     ap.add_argument("--quiet", action="store_true", help="only the summary lines")
     a = ap.parse_args()
+    if a.fps <= 0 or a.a_fast_us <= 0 or not math.isfinite(a.aim_us) or a.aim_us <= 0:
+        ap.error("frame rates and periods must be positive")
     rnd = random.Random(a.seed)
     S = dc.stereo.Stereo.from_json(os.path.join(HERE, "..", "..", a.calib, "stereo.json"))
-    F = dc.Fusion(S, remote_offset_us=PI_OFFSET + a.a_offset_err_us)
+    b_period = 1e6 / a.fps
+    trajectory = slow_ball if a.slow else ball
+    F = dc.Fusion(S, remote_offset_us=PI_OFFSET + a.a_offset_err_us, b_period_us=b_period, lost_runs=20, q=a.q)
     A = CamA(rnd, a.a_fast_us, a.a_miss, a.a_noise)
     t0, end = 1e6, 1e6 + a.seconds * 1e6
     occluded = lambda t: t0 + 2.5e6 <= t < t0 + 2.9e6  # noqa: E731
@@ -135,12 +149,12 @@ def main():
         heapq.heappush(ev, (t, order, kind, payload))
 
     k = 0
-    while t0 + k * B_PERIOD < end:                     # camera B frames: arrive B_LAT after the timestamp
-        push(t0 + k * B_PERIOD + B_LAT, "B", (t0 + k * B_PERIOD, k))
+    while t0 + k * b_period < end:                     # camera B frames: arrive B_LAT after the timestamp
+        push(t0 + k * b_period + B_LAT, "B", (t0 + k * b_period, k))
         k += 1
     push(t0 + 777, "Aframe", 0)                        # camera A: free-running, its own phase
     state_b = "idle"
-    errs, ready, modes, events, t_lost, last_aim = [], 0, {}, [], None, -1e18
+    errs, ready, modes, events, t_lost, due = [], 0, {}, [], None, None
     cpu = {"A": [0.0, 0], "B": [0.0, 0]}
     while ev:
         tnow, _, kind, payload = heapq.heappop(ev)
@@ -152,13 +166,13 @@ def main():
                 expo = A.expo()
                 tc = ts - dc.expo_shift(expo)          # its time in the fusion's convention (dual_core.expo_shift, measured)
                 vis = not occluded(tc)
-                Pm = np.mean([ball(tc + dt) for dt in np.linspace(-expo / 2, expo / 2, 11)], 0)
+                Pm = np.mean([trajectory(tc + dt) for dt in np.linspace(-expo / 2, expo / 2, 11)], 0)
                 (u, v), _ = F.project(Pm)
                 c, cmode, h, miss, trk = A.frame(vis, (u, v), tnow)
                 edge = math.floor(ts / 100000) * 100000
                 lat = A_FAST_LAT if cmode == 0 else A_SLOW_LAT
                 ln = line(seq, ts, c, 1, edge + edge_rt_off, ts - edge, expo, cmode=cmode, tr=15.0,
-                          h=h, miss=miss, trk=trk, tu=u, tv=v)
+                          h=h, miss=miss, trk=trk, tu=u, tv=v, area=round(math.pi * (20 * F.KA_[1, 1] / Pm[2]) ** 2))
                 push(ts + lat, "A", ln)
                 push(ts + A.period(), "Aframe", seq + 1)
             continue
@@ -168,18 +182,22 @@ def main():
             vis = not occluded(ts)
             c = []
             if state_b != "idle" and vis and rnd.random() > 0.1:
-                _, (u, v) = F.project(ball(ts))
+                _, (u, v) = F.project(trajectory(ts))
                 c.append((u + rnd.gauss(0, a.b_noise), v + rnd.gauss(0, a.b_noise)))
             if state_b != "idle" and rnd.random() < 0.3:
                 c.insert(0, (rnd.uniform(0, 640), rnd.uniform(0, 400)))
             edge = math.floor(ts / 100000) * 100000
             # the Pi 3B: its own clock and edge realtimes; since_us such that the mapping gives ts
-            fr = dc.parse_dual(line(seq, ts + 123456, c, 1, edge + edge_rt_off + 2000, ts - edge - PI_OFFSET, EXPO_B))
+            fr = dc.parse_dual(line(seq, ts + 123456, c, 1, edge + edge_rt_off + 2000, ts - edge - PI_OFFSET, EXPO_B,
+                                    area=round(math.pi * (10 * F.KB_[1, 1] / trajectory(ts)[2]) ** 2)))
             c0 = time.perf_counter()
             out = F.on_b(fr, arrive)
             cpu["B"][0] += time.perf_counter() - c0
             cpu["B"][1] += 1
             modes[F.mode] = modes.get(F.mode, 0) + 1
+        elif kind == "tick":
+            arrive, out = tnow, []
+            due = None
         else:                                          # a camera A line arrives
             arrive = tnow
             fr = dc.parse_dual(payload)
@@ -187,14 +205,15 @@ def main():
             out = F.on_a(fr, arrive)
             cpu["A"][0] += time.perf_counter() - c0
             cpu["A"][1] += 1
-        # aim as follow3d_dual.py: on whatever frame comes, at most every --aim-us
-        if F.mode == "track" and arrive - last_aim >= a.aim_us:
-            last_aim = arrive
-            ready += F.ready()
-            lead = 850 + 300 + a.hold * a.aim_us             # D + DAC write + hold x aim period
+        if F.ready() and due is None:
+            ready += 1
+            lead = 850 + 600 + a.hold * a.aim_us             # D + solve/write + hold x aim period
             P = F.aim_point(arrive + lead)
+            if P is not None:
+                due = arrive + a.aim_us
+                push(due, "tick", None)
             if P is not None and not occluded(arrive):
-                T = ball(arrive + lead)
+                T = trajectory(arrive + lead)
                 d, r = P - T, T / np.linalg.norm(T)          # along / across the Pi 3B camera's view ray
                 xh = np.array([1.0, 0, 0])
                 hdir = xh - (xh @ r) * r
@@ -221,7 +240,10 @@ def main():
         for e in events:
             print(e)
     e = np.array(errs)
-    print(f"modes (B frames): {modes}; aimed in {ready} frames; camera A frames {A.frames}; stats {F.stats}")
+    print(f"modes (B frames): {modes}; ready on {ready} aim ticks; camera A frames {A.frames}; stats {F.stats}")
+    if not len(e):
+        print("no visible aim samples")
+        return
     for i, name in enumerate(("3D", "across Pi 3B cam's ray", "  horizontal", "  vertical", "along it (depth)")):
         j = (0, 1, 3, 4, 2)[i]
         print(f"aim error {name:22s}: median {np.median(e[:, j]):6.2f} mm, p95 {np.percentile(e[:, j], 95):6.2f} mm, "

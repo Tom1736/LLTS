@@ -957,6 +957,7 @@ int main(int argc, char **argv) {
         }
 
         // ---- search
+        D.small_streaks = slow && expo_t * LINE_US > 2500 && !spot_on;
         if (tg.state) {
             if (tg.t < 0) tg.t = t;
             double dt = (t - tg.t) / 1e6;

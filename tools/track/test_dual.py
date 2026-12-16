@@ -1,0 +1,323 @@
+"""Hardware-free regression tests for the dual tracker. Run with python3 tools/track/test_dual.py."""
+import io
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+import numpy as np
+
+import dual_core as dc
+import galvo
+from follow3d_dual import AimLoop, DualStream, acam_exposure
+from sim_dual import line
+from snap_view import HDR
+
+
+CAL = Path(__file__).resolve().parents[2] / "calib" / "galvo-2026-12-15d-fast"
+
+
+class DualTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.S = dc.stereo.Stereo.from_json(CAL / "stereo.json")
+
+    def test_batch_uses_local_edges_and_exposure_midpoints(self):
+        clock = dc.ClockMap()
+        # A's long exposure at 10 ms counts at 5.625 ms. B has a
+        # different clock, and names the same pulse 2 ms later.
+        a = dc.parse_dual(line(1, 110000, [], 1, 100000, 10000, 9750))
+        early = dc.parse_dual(line(2, 505000, [], 1, 102000, 5000, 1000))
+        late = dc.parse_dual(line(3, 507000, [], 1, 102000, 7000, 1000))
+        ordered = dc.order_batch([("A", a), ("B", late), ("B", early)], clock)
+        self.assertEqual([fr["seq"] for _, fr in ordered], [2, 1, 3])
+
+    def test_scalar_projection_matches_calibration_in_both_layouts(self):
+        for role in "AB":
+            f = dc.Fusion(self.S, acam_cal=role)
+            for p in [np.array([-80, 55, 580]), np.array([400, -300, 1650])]:
+                u, v, x, y = self.S.project(p)
+                a, b = np.array([u[0], v[0]]), np.array([x[0], y[0]])
+                if role == "B":
+                    a, b = b, a
+                np.testing.assert_allclose(f.project(p), (a, (b - .5) / 2), atol=1e-10)
+
+    def test_late_update_matches_chronological_fusion(self):
+        f = dc.Fusion(self.S)
+        def fuse(order):
+            k = dc.EKF(dc.DEFAULT_Q)
+            k.reset(0, [0, 0, 600])
+            for i in order:
+                h, R = (f._hA, f.RA) if i % 2 else (f._hB, f.RB)
+                z = h(np.array([i, -i, 600.]))[0]
+                t = i * 2500
+                k.nis(t, h, z + .01, R)
+                k.nis(t, h, z, R)
+                self.assertTrue(k.add(t, h, z, R))
+            return k
+        expected = fuse([1, 2, 3, 4])
+        late = fuse([2, 1, 4, 3])
+        np.testing.assert_allclose(late.x, expected.x, atol=1e-9)
+        np.testing.assert_allclose(late.P, expected.P, atol=1e-9)
+
+    def test_reanchor_relearns_motion_after_gross_depth_error(self):
+        k = dc.EKF(dc.DEFAULT_Q)
+        k.reset(0, [0, 0, 250])
+        k.x[3:] = 500
+        k.reanchor(0, [0, 0, 2400], sp=10, sz=50)
+        np.testing.assert_array_equal(k.x[3:], 0)
+
+    def test_aim_requires_recent_stereo_at_command_time(self):
+        f = dc.Fusion(self.S)
+        f.ekf.reset(30000, [0, 0, 580], sp=1)
+        f.mode, f.ekf.n, f.n_A = dc.TRACK, 5, 2
+        f.t_a_used = f.t_b_used = f.t_meas = 30000
+        self.assertIsNone(f.aim_point(35000))  # no size confirmation yet
+        f.ball_size_ok = True
+        self.assertIsNotNone(f.aim_point(35000))
+        self.assertIsNone(f.aim_point(35000, coast_us=4000))
+        for a, b in [(9000, 30000), (30000, 9000)]:
+            f.t_a_used, f.t_b_used = a, b
+            self.assertIsNone(f.aim_point(35000))
+
+    def test_ball_area_at_corrected_depth(self):
+        f = dc.Fusion(self.S)
+        f.ekf.reset(0, [0, 0, 2300])
+        self.assertTrue(f._ball_size(180, 45))
+        self.assertFalse(f._ball_size(72, 334))
+        f.ekf.reset(0, [0, 0, 1270])
+        self.assertFalse(f._ball_size(66, 22))
+        f.ekf.reset(0, [0, 0, 580])
+        self.assertTrue(f._ball_size(3200, 800))
+
+    def test_timer_predicts_between_frames_and_expires(self):
+        f = dc.Fusion(self.S)
+        f.ekf.reset(100000, [0, 0, 2100], sp=1, velocity=[4800, 0, 0])
+        f.mode, f.ekf.n, f.n_A, f.ball_size_ok = dc.TRACK, 5, 2, True
+        f.t_a_used = f.t_b_used = f.t_meas = 100000
+        cal = galvo.Calibration.from_dict(json.loads((CAL / "galvo.json").read_text()))
+        args = SimpleNamespace(range="0.5,9.5", max_step=0, no_aim=False,
+                               no_predict=False, aim_us=dc.AIM_US, hold=.5)
+        device, laser, moves = Mock(x=5., y=5.), Mock(), io.StringIO()
+        now = 104000
+        timer = AimLoop(args, cal, device, laser, None, 950, moves, clock=lambda: now)
+        first, _ = timer.tick(f, True, True)
+        self.assertAlmostEqual(timer.timeout(), .0015)
+        self.assertIsNone(timer.tick(f, True, True))  # no extra write
+        stream = SimpleNamespace(fd=4, sfd=-1, sock=Mock(), clock=f.clock)
+        stream.batches = lambda timer: DualStream.batches(stream, timer)
+        with patch("follow3d_dual.select.select", return_value=([], [], [])) as wait:
+            cam, fr, _, end = next(DualStream.tracking_events(stream, timer))
+            self.assertEqual((cam, fr, end), (None, None, True))
+            self.assertAlmostEqual(wait.call_args[0][-1], .0015)
+        now += 1500
+        second, _ = timer.tick(f, False, False)
+        self.assertGreater(second[0], first[0])
+        self.assertEqual(f.ekf.t, 100000)
+        self.assertEqual(timer.between, 1)
+        self.assertEqual(moves.getvalue().splitlines()[1].split("\t")[4], "1")
+        now += 7000
+        timer.tick(f, False, False)
+        self.assertIsNone(timer.tick(f, False, False))  # no catch-up burst
+        now = 124000
+        self.assertIsNone(timer.tick(f, False, False))
+        self.assertFalse(timer.armed)
+        laser.set.assert_called_with(False)
+        self.assertEqual(device.move.call_count, 3)
+        f.t_a_used = f.t_b_used = f.t_meas = now
+        args.no_aim = True
+        self.assertIsNone(timer.tick(f, True, True))
+        self.assertEqual(device.move.call_count, 3)
+
+    def test_bounce_requires_reversal_and_stereo(self):
+        for distractor in (True, False):
+            f = dc.Fusion(self.S)
+            origin = np.array([-350., 0., 2200.])
+            f.ekf.reset(100000, origin, sp=.5, sv=5, velocity=[-7000., 0., 0.])
+            f.mode, f.n_A, f.n_B, f.ball_size_ok = dc.TRACK, 8, 9, True
+            f.t_a_used = f.t_b_used = f.t_meas = 100000
+            f.clock.add_local(dict(ts=100000, edge=100000, since=0))
+            for i in (1, 2):
+                t = 100000 + i * 3333
+                a, b = f.project(origin + np.array([i * 16., 0., 0.]))
+                f.a_ref = (t, a[0], a[1] + (60 if distractor else 0))
+                fr = dc.parse_dual(line(i, t, [b], 1, 100000, t - 100000, 1000,
+                                        tu=b[0], tv=b[1], area=50))
+                f.on_b(fr, t + 4000)
+                if i == 1 or distractor:
+                    self.assertLess(f.ekf.x[3], 0)
+            if not distractor:
+                self.assertEqual(f.stats["bounces"], 1)
+                self.assertAlmostEqual(f.ekf.x[3], 4800, delta=200)
+                self.assertTrue(f.ready())
+
+    @unittest.skipUnless(shutil.which("cc"), "C compiler needed for detector replay")
+    def test_long_exposure_streaks(self):
+        # Below the 80% streak threshold but above the normal dark threshold.
+        # The short exposure, a thin edge and an existing core stay unchanged.
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "det3_snap"
+            source = Path(__file__).with_name("det3_snap.c")
+            subprocess.run(["cc", "-O2", str(source), "-lm", "-o", str(exe)], check=True)
+            snap = Path(tmp) / "test.snap"
+            bg = np.full((800, 1280), 100, np.uint8)
+            with snap.open("wb") as f:
+                f.write(HDR.pack(b"ASN1", 1, 1280, 0, 800, 0, 0, 0, 0))
+                f.write(bg.tobytes())
+                for i, (expo, value) in enumerate([(9754, 62), (1000, 62), (9754, 25), (3100, 62)], 1):
+                    frame = bg.copy()
+                    frame[300:314, 600:626] = value
+                    frame[100:104, 800:850] = 62
+                    frame[400:412, 100:112] = 25
+                    raw = line(i, 10000 * i, [], 1, 1, 1, expo, cmode=1, h=800).encode()
+                    f.write(HDR.pack(b"ASN1", 0, 1280, 0, 800, i, 10000 * i, len(raw), 0))
+                    f.write(raw)
+                    f.write(frame.tobytes())
+            result = subprocess.run([str(exe), "-s", str(snap)], capture_output=True, text=True, check=True)
+            self.assertEqual([row.split()[1:3] for row in result.stdout.splitlines()],
+                             [["1", "2"], ["1", "1"], ["2", "2"], ["1", "2"]])
+
+    def test_throw_moves_during_stereo_confirmation(self):
+        # The slow A frames are already 19 ms old on receipt. By the
+        # second B hit the ball has moved about a whole stereo baseline.
+        for direction in (-1, 1):
+            f = dc.Fusion(self.S, b_period_us=3333)
+            def point(dt):
+                return np.array([direction * (dt * .0055 - 150), dt * .001, 2100.])
+            for n, dt in enumerate((0, 10000)):
+                a, _ = f.project(point(dt))
+                ts = 100000 + dt + 4377
+                fr = dc.parse_dual(line(n, ts, [a], 1, 100000, ts - 100000, 9754, cmode=1, h=800))
+                out = f.on_a(fr, 119000 + dt)
+                self.assertTrue(any(cam == "B" and msg.startswith("line ") for cam, msg in out))
+                self.assertEqual(f.mode, dc.CONFIRM)
+                self.assertIsNone(f.aim_point(ts + 20000))
+            self.assertTrue(any(cam == "A" and msg.startswith("pred ") for cam, msg in out))
+            for n, dt in enumerate((27000, 30333)):
+                _, b = f.project(point(dt))
+                fr = dc.parse_dual(line(n, 100000 + dt, [b], 1, 100000, dt, 1000))
+                f.on_b(fr, 104000 + dt)
+                if n == 0:
+                    self.assertEqual(f.mode, dc.CONFIRM)
+            self.assertEqual(f.mode, dc.TRACK)
+            self.assertAlmostEqual(f.ekf.x[2], 2100, delta=40)
+            self.assertAlmostEqual(f.ekf.x[3], direction * 5500, delta=300)
+            self.assertFalse(f.ready())  # still needs a fresh A depth anchor
+
+    def test_dual_full_frame_exposure(self):
+        self.assertEqual(acam_exposure([]), ["-E", "3100", "-j", "200"])
+        for opts in (["-j", "64"], ["-E9750"], ["-P", "file"]):
+            self.assertEqual(acam_exposure(opts), [])
+
+    def test_in_flight_frame_anchors_fast_throw(self):
+        # At confirmation the next A exposure is already 10 ms old.
+        # Require that independent observation even with two good B hits.
+        for expo, speed in [(9754, 10500), (3100, 13300)]:
+            f = dc.Fusion(self.S, b_period_us=3333)
+            def observation(cam, dt, index, offset=0):
+                p = np.array([400 - speed * dt / 1e6, 40., 2100.])
+                a, b = f.project(p)
+                ts = 100000 + dt + (dc.expo_shift(expo) if cam == "A" else 0)
+                uv = (a[0] + offset, a[1]) if cam == "A" else b
+                return dc.parse_dual(line(index, ts, [uv], 1, 100000, ts - 100000,
+                                          expo if cam == "A" else 1000, cmode=int(cam == "A"),
+                                          h=800 if cam == "A" else 400, area=230 if cam == "A" else 52))
+            for n, dt in enumerate((0, 10000)):
+                f.on_a(observation("A", dt, n), 119000 + dt)
+            for n, dt in enumerate((27000, 30333)):
+                f.on_b(observation("B", dt, n), 104000 + dt)
+            self.assertEqual(f.mode, dc.TRACK)
+            self.assertFalse(f.ready())
+            f.on_a(observation("A", 10000, 1), 135000)
+            self.assertFalse(f.ready())
+            f.on_a(observation("A", 19000, 2, 30), 138000)
+            self.assertFalse(f.ready())
+            f.on_a(observation("A", 20000, 3), 139000)
+            self.assertTrue(f.ready())
+            self.assertEqual(f.ekf.t, 130333)
+            self.assertEqual(f.t_a_used, 120000)
+            # Measure transverse error at the ball. Depth error along
+            # the viewing ray does not translate directly into aim error.
+            true = np.array([400 - speed * .041, 40., 2100.])
+            ray = true / np.linalg.norm(true)
+            miss = np.linalg.norm(np.cross(ray, f.aim_point(141000) - true))
+            self.assertLess(miss, 10.)  # half the ball radius, in mm
+            self.assertIsNone(f.aim_point(146000))
+
+    def test_rebound_with_late_a_needs_continuous_b_path(self):
+        for bad_path in (True, False):
+            f = dc.Fusion(self.S, b_period_us=3333, lost_runs=20)
+            start = np.array([-400., 0., 2300.])
+            f.ekf.reset(100000, start, sp=.5, sv=5, velocity=[-8000., 0., 0.])
+            f.mode, f.n_A, f.n_B, f.ball_size_ok = dc.TRACK, 8, 9, True
+            f.t_a_used = f.t_b_used = f.t_meas = 100000
+            f.clock.add_local(dict(ts=100000, edge=100000, since=0))
+            for i in range(1, 9):
+                t = 100000 + i * 3333
+                a, b = f.project(start + np.array([17 * i, 0., 0.]))
+                if i == 2:
+                    delayed = (t, *a)
+                if i == 5 and bad_path:
+                    b = b[0], b[1] + 5
+                if i == 8:
+                    f.a_ref = delayed
+                fr = dc.parse_dual(line(i, t, [b], 1, 100000, t - 100000, 1000,
+                                        tu=b[0], tv=b[1], area=50))
+                f.on_b(fr, t + 3000)
+            self.assertEqual(f.stats.get("bounces", 0), int(not bad_path))
+            if not bad_path:
+                self.assertAlmostEqual(f.ekf.x[3], 5100, delta=200)
+
+    def test_distant_distractor_does_not_move_or_extend_candidate(self):
+        f = dc.Fusion(self.S)
+        for n, u in enumerate((500, 700)):
+            dt = n * 10000
+            fr = dc.parse_dual(line(n, 100000 + dt, [(u, 300)], 1, 100000, dt, 1000, cmode=1, h=800))
+            f.on_a(fr, 119000 + dt)
+        self.assertEqual(f.cand, (500, 300, 100000, 169000))
+        self.assertEqual(f.cand_vel, (0., 0.))
+        fr = dc.parse_dual(line(10, 170000, [], 1, 100000, 70000, 1000))
+        f.on_b(fr, 174000)
+        self.assertEqual(f.mode, dc.ACQUIRE)
+
+    def test_one_wrong_blob_cannot_replace_a_settled_track(self):
+        f = dc.Fusion(self.S)
+        p = np.array([-50., 0., 580.])
+        f.ekf.reset(100000, p, sp=.1, sv=10, sa=100)
+        f.mode = dc.TRACK
+        f.clock.add_local(dict(ts=100000, edge=100000, since=0))
+        # A spurious B candidate along the right epipolar line, 15% nearer.
+        a, _ = f.project(p)
+        other = f.tvec + .85 * (p - f.tvec)
+        _, b = f.project(other)
+        for n in (1, 2):
+            t = 100000 + n * 3000
+            f.a_ref = (t, *a)
+            fr = dc.parse_dual(line(n, t, [b], 1, 100000, t - 100000, 1000))
+            f.on_b(fr, t)
+            self.assertEqual(f.row["used"], n - 1)
+            if n == 1:
+                np.testing.assert_allclose(f.ekf.x[:3], p)
+        self.assertEqual(f.stats["b_reanchor"], 1)
+
+    def test_small_reversal_and_stationary_command(self):
+        cal = galvo.Calibration.from_dict(json.loads((CAL / "galvo.json").read_text()))
+        angle = cal.angles(5, 5)
+        side = [1., 1.]
+        current = cal.codes(*angle, side)
+        target = cal.angles(5, 4.999)
+        cmd, side = dc.tracking_codes(cal, target, current, side)
+        self.assertLess(abs(cmd[1] - current[1]), .002)
+        repeat, _ = dc.tracking_codes(cal, target, cmd, side)
+        np.testing.assert_allclose(repeat, cmd)
+        large, side = dc.tracking_codes(cal, cal.angles(5, 4), cmd, side)
+        self.assertEqual(side[1], -1)
+        np.testing.assert_allclose(large, cal.codes(*cal.angles(5, 4), [1, -1]))
+
+
+if __name__ == "__main__":
+    unittest.main()

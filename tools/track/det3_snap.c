@@ -4,9 +4,10 @@
 // background record before it (thresholds rebuilt from it: the running background between records
 // isn't saved, so results differ a little from the live run's). Two detector settings side by side:
 // -c N sets the edge contact a blob may have and not be cut (cut_thin, px at S = 1) of the second
-// run; the first always uses 0 (any contact cuts: the rule before 2026-12-15).
+// run; by default the first uses 0 (any contact cuts: the rule before 2026-12-15).
 // Output, one line per frame: seq k0 k1 [u v px]*k1   (k0, k1: uncut blobs with cut_thin 0 and -c)
-// usage: det3_snap [-c 6] [-b 16] [-r 50] [-m 12] [-d 0.8] file.snap > out.txt
+// -s compares the existing and small-streak detectors with identical cut_thin (-c).
+// usage: det3_snap [-s] [-c 6] [-b 16] [-r 50] [-m 12] [-d 0.8] file.snap > out.txt
 // build: gcc -O2 -Wall -o det3_snap det3_snap.c -lm
 #include <getopt.h>
 #include <stdint.h>
@@ -34,15 +35,16 @@ static int uncut(const det3_t *d) {
 }
 
 int main(int argc, char **argv) {
-    int cut_thin = D3_CUT_THIN, black = 16, ratio = 50, nmin = 12, o;
+    int streaks = 0, cut_thin = D3_CUT_THIN, black = 16, ratio = 50, nmin = 12, o;
     double dark_max = 0.8;
-    while ((o = getopt(argc, argv, "c:b:r:m:d:")) != -1) switch (o) {
+    while ((o = getopt(argc, argv, "sc:b:r:m:d:")) != -1) switch (o) {
+        case 's': streaks = 1; break;
         case 'c': cut_thin = atoi(optarg); break;
         case 'b': black = atoi(optarg); break;
         case 'r': ratio = atoi(optarg); break;
         case 'm': nmin = atoi(optarg); break;
         case 'd': dark_max = atof(optarg); break;
-        default: fprintf(stderr, "usage: det3_snap [-c 6] [-b 16] [-r 50] [-m 12] [-d 0.8] file.snap\n"); return 1;
+        default: fprintf(stderr, "usage: det3_snap [-s] [-c 6] [-b 16] [-r 50] [-m 12] [-d 0.8] file.snap\n"); return 1;
     }
     if (optind >= argc) { fprintf(stderr, "no file\n"); return 1; }
     FILE *f = fopen(argv[optind], "rb");
@@ -57,9 +59,9 @@ int main(int argc, char **argv) {
     hdr_t hd;
     while (fread(&hd, sizeof hd, 1, f) == 1) {
         if (memcmp(hd.magic, "ASN1", 4) || hd.w != W || hd.y0 + hd.h > H) { fprintf(stderr, "bad record\n"); break; }
-        size_t ll = hd.line_len < sizeof line - 1 ? hd.line_len : sizeof line - 1;
+        if (hd.line_len >= sizeof line) { fprintf(stderr, "bad line length\n"); return 1; }
         if (fread(line, 1, hd.line_len, f) != hd.line_len) break;
-        line[ll] = 0;
+        line[hd.line_len] = 0;
         if (fread(buf, 1, (size_t)W * hd.h, f) != (size_t)W * hd.h) break;
         if (hd.kind == 1) {                       // background: thresholds from it
             det3_learn_reset(&D, 1);
@@ -92,9 +94,11 @@ int main(int argc, char **argv) {
         for (int y = 0; y < hd.h; y++)
             for (int x = 0; x < W; x++) img[(hd.y0 + y) * W + x] = lut[buf[y * W + x]];
         D.spot_x = D.spot_y = -1;
-        D.cut_thin = 0;
+        D.small_streaks = 0;
+        D.cut_thin = streaks ? cut_thin : 0;
         det3_detect(&D, img, wx0, wy0, wx1, wy1);
         int k0 = uncut(&D);
+        D.small_streaks = streaks && hd.h == H && nt >= e + 18 && atof(tok[e + 17]) > 2500;
         D.cut_thin = cut_thin;
         det3_detect(&D, img, wx0, wy0, wx1, wy1);
         int k1 = uncut(&D);
