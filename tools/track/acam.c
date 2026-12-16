@@ -30,7 +30,12 @@
 //   2026-12-15 any frame more than 35 % off its own settings was skipped: on that day's run 12 %
 //   of camera A's frames while tracking, mostly the first band after a whole frame, which had the
 //   whole frame's 9.75 ms exposure and gain (brightness 0.99 of SLOW, 10 ms after it), and mid-band
-//   frames that were bright by flicker (0.56 against 0.40).
+//   frames that were bright by flicker (0.56 against 0.40). The expected brightness is scaled by the
+//   scene's light level, which follows the frames at their settings (~20 frames) and jumps to the
+//   measured one after 2 exposure / gain rewrites that didn't help, so a real change of the light
+//   can't get every frame skipped for good (skipped frames don't update the background). On
+//   2026-12-17 that happened twice, at 0.62: not the light but the background, which crept up while
+//   SLOW rows went into it scaled (see "running background" in main; now they go in raw).
 // Frame sync: the frames are not phase locked (the period changes with the mode, and steering would
 //   cost an I2C write per frame); the 10 Hz reference pulse only timestamps them: since_us = frame
 //   timestamp - the latest edge before it, edge_rt_us = that edge's realtime, which is what puts
@@ -327,6 +332,7 @@ static void *settings_writer(void *arg) {
 // the brightness scaling applied; only the rows this frame has (its band) exist.
 static det3_t D;
 static uint8_t img[W * H];
+static uint8_t rawimg[W * H];                     // unscaled SLOW rows for the running background
 static uint32_t rowmark[H], cur_mark = 1;
 static const uint8_t *src;                        // buffer: row y of the frame at src + (y - src_y0) * src_bpl
 static int src_bpl = W, src_y0 = 0, src_y1 = H;
@@ -697,6 +703,8 @@ int main(int argc, char **argv) {
     int cmdlen = 0;
     int st_f = 0, st_s = 0, st_fdrop = 0, st_sdrop = 0, st_trk = 0, st_acq = 0, st_grow = 0, st_abandon = 0, st_settle = 0;
     int st_toslow = 0, st_tofast = 0, st_unk = 0, st_oldexpo = 0, st_rewrite = 0, bad_run = 0, force_rw = 0, drops_line = 0;
+    int rw_tries = 0;                             // exposure / gain rewrites since a frame clearly at its settings
+    double scene = 1.0, scene_said = 1.0;         // the light's level against the background's (brightness check)
     double st_fproc = 0, st_sproc = 0, st_fmax = 0, st_smax = 0, st_h = 0, t_last_frame = now_us(), t_stat = now_us();
     double t_begin = now_us();
     double Lns = LINE_US * 1000;                  // line time, ns (learned from frame intervals, as fastcam)
@@ -802,7 +810,7 @@ int main(int argc, char **argv) {
                 spot_on = k != 0;
                 if (spot_on) { tg.state = 0; want_slow = 1; }
             } else if (!strncmp(s, "bg", 2)) {
-                learning = 1; learn_n = 0; det3_learn_reset(&D, 1); tg.state = 0; want_slow = 1;
+                learning = 1; learn_n = 0; scene = scene_said = 1.0; rw_tries = 0; det3_learn_reset(&D, 1); tg.state = 0; want_slow = 1;
                 printf("# learning the background again (command): keep the object out of view\n");
             } else if (sscanf(s, "hint %lf %lf %lf", &u, &v, &r) == 3) {
                 hint_u = u; hint_v = v; hint_r = r; hint_t = now_us(); hint_line = 0;
@@ -864,12 +872,23 @@ int main(int argc, char **argv) {
             // (spot frames are skipped: at their short exposure the scene is near the black level)
             // expected: this frame's exposure x gain against SLOW's (the background's); FAST frames are
             // scaled up around the black level, every frame by its measured brightness (flicker)
-            double ge = replay ? 1.0 : (double)cs.expo * cs.gain / ((double)expo_s * gain_s);   // replay: as recorded
-            double gp = (double)ps.expo * ps.gain / ((double)expo_s * gain_s);              // ... the previous frame's
+            // scene: the light's level against the background's (1 = as learned); the expected brightness
+            // follows it, or a darker room (seen 2026-12-17: 0.61..0.63 for whole SLOW frames, the line at
+            // 0.63) gets every frame skipped, and skipped frames don't update the background: camera A blind
+            // for good, with an exposure / gain rewrite every 3 frames that can't help
+            double ge = (replay ? 1.0 : (double)cs.expo * cs.gain / ((double)expo_s * gain_s)) * scene;   // replay: as recorded
+            double gp = (double)ps.expo * ps.gain / ((double)expo_s * gain_s) * scene;              // ... the previous frame's
             double half = 0.5 * fabs(log((double)expo_s * gain_s / ((double)expo_f * gain_f)));
             g = frame_gain();
             if (fabs(log(g / ge)) <= half) {
-                // its own settings (an exposure increase still counts from the next frame: expo_t above)
+                // its own settings (an exposure increase still counts from the next frame: expo_t above);
+                // the scene level follows slowly (~20 frames; FAST's flicker averages out)
+                scene *= exp(0.05 * log(g / ge));
+                if (fabs(log(g / ge)) < half / 2) rw_tries = 0;
+                if (fabs(log(scene / scene_said)) > 0.1) {
+                    printf("# scene brightness now %.2f of the background's\n", scene);
+                    scene_said = scene;
+                }
             } else if (!replay && (ps.expo != cs.expo || ps.gain != cs.gain) && fabs(log(g / gp)) <= half) {
                 expo_t = ps.expo;                 // it still had the previous settings: searched, timed with them
                 st_oldexpo++;
@@ -879,12 +898,26 @@ int main(int argc, char **argv) {
                 // the same settings for a while and still the wrong brightness: the sensor didn't take
                 // a write's exposure / gain (seen 2026-12-15: whole frames at the band's 1 ms and gain
                 // 248 for 38 s, every one skipped), and the writer only writes them when they change.
-                // Three such frames in a row: write exposure and gain again.
+                // Three such frames in a row: write exposure and gain again. Still wrong after two
+                // rewrites: it's the light, not the sensor; the scene level jumps to it and the frame is
+                // searched (scaled by its measured brightness like any other)
                 if (ps.expo == cs.expo && ps.gain == cs.gain && ++bad_run >= 3 && !force_rw) {
-                    force_rw = 1;
-                    st_rewrite++;
-                    printf("# %d frames in a row at brightness %.2f (settings: %.2f): exposure and gain written again\n",
-                           bad_run, g, ge);
+                    if (rw_tries < 2) {
+                        force_rw = 1;
+                        rw_tries++;
+                        st_rewrite++;
+                        printf("# %d frames in a row at brightness %.2f (settings: %.2f): exposure and gain written again\n",
+                               bad_run, g, ge);
+                    } else {
+                        scene *= g / ge;
+                        scene_said = scene;
+                        rw_tries = 0;
+                        bad_run = 0;
+                        flag = unknown ? 1 : 0;
+                        st_settle--;
+                        printf("# brightness %.2f (settings: %.2f) after 2 rewrites: the light changed; scene brightness "
+                               "now %.2f of the background's\n", g, ge, scene);
+                    }
                 }
             }
             if (flag != 2) bad_run = 0;
@@ -1059,15 +1092,32 @@ int main(int argc, char **argv) {
         if (!tg.state && !want_slow) want_slow = 1;
 
         // ---- running background: SLOW a stripe of rows, FAST the band of every -V th frame; the
-        //      target's box left out; then a stripe of thresholds
+        //      target's box left out; then a stripe of thresholds.
+        //      SLOW rows go in raw (not scaled by the frame's measured brightness): SLOW has the learn's
+        //      exposure and gain, so the raw rows hold the background to the real light. Scaled, every
+        //      frame was matched to the background's own median, and nothing held its level: a darker
+        //      foreground (the thrower) pulls the median down, the rest of the frame is scaled up into
+        //      the background, and so on. On 2026-12-16/17 it rose ~1 % per 2 s while the raw frames
+        //      stayed level, until SLOW frames measured 0.62 and were all skipped (brightness check).
         {
-            int y0 = 0, y1 = 0;
+            int y0 = 0, y1 = 0, raw = 0;
             if (slow && spot_on && cs.expo == expo_sp && cs.gain == gain_spot) {
                 // spot frames (1 ms, gain 1x: ~1/80 of SLOW's brightness, not scaled) stay out of the background
-            } else if (slow) { y0 = uy; y1 = uy + upd_rows > H ? H : uy + upd_rows; uy = y1 >= H ? 0 : y1; }
+            } else if (slow) {
+                // only frames that really had SLOW's exposure and gain (not the first after FAST: expo_t)
+                if (cs.expo == expo_s && cs.gain == gain_s && expo_t == expo_s) {
+                    y0 = uy; y1 = uy + upd_rows > H ? H : uy + upd_rows; uy = y1 >= H ? 0 : y1;
+                    raw = 1;
+                }
+            }
             else if (++nfast % fast_every == 0) { y0 = src_y0; y1 = src_y1; }
             if (y1 > y0) {
-                ensure_rows(y0, y1);
+                const uint8_t *uimg = img;
+                if (raw) {                        // straight from the buffer (img's rows may be scaled)
+                    for (int y = y0; y < y1; y++)
+                        memcpy(rawimg + (size_t)y * W, src + (size_t)(y - src_y0) * src_bpl, W);
+                    uimg = rawimg;
+                } else ensure_rows(y0, y1);
                 d3box_t ex[2];
                 int nex = 0;
                 if (tg.state) {
@@ -1077,7 +1127,7 @@ int main(int argc, char **argv) {
                 }
                 if (mode) ex[nex++] = (d3box_t){(int)(ou - 2 * (tg.r + margin)), (int)(ov - 2 * (tg.r + margin)),
                                                 (int)(ou + 2 * (tg.r + margin)) + 1, (int)(ov + 2 * (tg.r + margin)) + 1};
-                det3_update(&D, img, y0, y1, ex, nex);
+                det3_update(&D, uimg, y0, y1, ex, nex);
                 det3_refresh_next(&D, ref_rows);
             }
         }
@@ -1160,6 +1210,7 @@ int main(int argc, char **argv) {
                 want = FAST_SET(y0, nh);
             }
             if (replay) {
+                if (force_rw) { force_rw = 0; bad_run = 0; }   // nothing to write again: done at once
                 if (!same_set(settings_for(seq + 1), want)) { want.seq = seq + 1; sched_add(want); }
                 written = want;
             } else {
