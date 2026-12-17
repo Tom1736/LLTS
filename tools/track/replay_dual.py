@@ -3,7 +3,7 @@
 compare calibrations and fusion settings on the same recording. Runs on the PC.
 
   replay_dual.py RUN [--calib DIR ...] [--gate 16] [--lost-runs 20] [--a-lost-ms 60] [--a-px 1.5] [--b-px 1.0]
-                 [--score] [--timing] [--coverage] [--q 1e9] [--init-sv 3000] [--init-sa 3e4] [--reanchor-sv 1500]
+                 [--score] [--timing] [--coverage] [--fast-aim] [--q 1e9] [--init-sv 3000] [--init-sa 3e4] [--reanchor-sv 1500]
 
 RUN: the run's log without extension (~/runs/follow3d_dual_<time>: its .csv and _lines.txt).
 Frames in a poll are fused in exposure order. A poll is reconstructed from the CSV's
@@ -143,24 +143,33 @@ class TimingScore:
     """Isolate command timing with the same fusion and the same camera lines.
     Compare the point held at each later A detection, excluding long gaps.
     Model a step at the mirror midpoint and no clipping or jump limiting.
-    Polls cannot be interrupted while fusing or during solve/write."""
-    def __init__(self, period, delay_us, work_us=600, coverage=None):
+    The first fast stereo match can trigger a command partway through a poll."""
+    def __init__(self, period, delay_us, work_us=dc.AIM_WORK_US, coverage=None, hold=.5, fixed_hold=False):
         self.coverage = coverage
         self.period, self.delay, self.work = period, delay_us, work_us
         self.due = [-np.inf, -np.inf]
         self.busy = [-np.inf, -np.inf]
         self.commands = [[], []]
+        self.cadence = dc.AimCadence(period, not fixed_hold)
+        self.hold = hold
         self.timed = 0
 
     def _command(self, F, t, i, period):
         effective = t + self.work + self.delay
-        point = F.aim_point(effective + period / 2)
+        # Keep the historical frame-only comparison fixed. The periodic loop
+        # estimates how long this command will last just like the live loop.
+        hold_us = self.hold * self.cadence.interval if i == 1 else period / 2
+        point = F.aim_point(effective + hold_us)
         if point is None:
             self.due[i] = -np.inf
+            if i == 1:
+                self.cadence.reset()
             return False
         self.commands[i].append((effective, *F.project(point)[0]))
-        if i == 1 and self.coverage:
-            self.coverage.command(effective, point)
+        if i == 1:
+            self.cadence.written(t + self.work)
+            if self.coverage:
+                self.coverage.command(effective, point)
         self.due[i] = t + period
         self.busy[i] = t + self.work
         return True
@@ -177,6 +186,8 @@ class TimingScore:
             self.busy[i] = t
             if not F.ready():
                 self.due[i] = -np.inf
+                if i == 1:
+                    self.cadence.reset()
             elif t >= self.due[i]:
                 self._command(F, t, i, period)
 
@@ -223,6 +234,7 @@ class AimScore:
 
     def observe(self, batch):
         self.batch_us = self.frame_us * len(batch)
+        self.timed_us = 0
         self.original = None
         for cam, fr in batch:
             r = fr["log"]
@@ -244,9 +256,16 @@ class AimScore:
                 self.old_codes = float(r["dac_x"]), float(r["dac_y"])
                 self.logged += 1
 
+    def fast_start(self, F, now, index):
+        # Tick immediately, then charge only the remaining frames at the end
+        # of the poll. Keep the complete batch time for the frame-only score.
+        elapsed = index * self.frame_us
+        self.timing.poll(F, now, elapsed - self.timed_us)
+        self.timed_us = elapsed
+
     def sample(self, F, now):
         if self.timing:
-            self.timing.poll(F, now, self.batch_us)
+            self.timing.poll(F, now, self.batch_us - self.timed_us)
         now += self.batch_us
         if now - self.last_aim < 2500 or not F.ready():
             return
@@ -329,10 +348,12 @@ def replay(run, S, score=None, **kw):
             if getattr(score, "timing", None):
                 score.timing.before_read(F, now)
             score.observe(batch)
-        for cam, fr in dc.order_batch(batch, F.clock):
+        for index, (cam, fr) in enumerate(dc.order_batch(batch, F.clock), 1):
             mode0 = F.mode
             (F.on_b if cam == "B" else F.on_a)(fr, now)
             row = F.row
+            if row.get("fast_start") and index < len(batch) and getattr(score, "timing", None):
+                score.fast_start(F, now, index)
             if mode0 == dc.TRACK or F.mode == dc.TRACK:
                 c = per[cam]
                 c["frames"] += 1
@@ -371,6 +392,10 @@ def main():
     ap.add_argument("--timing", action="store_true", help="compare frame-only and periodic holds on the same fusion")
     ap.add_argument("--coverage", action="store_true", help="include --timing and model periodic beam coverage at 0–10 V")
     ap.add_argument("--aim-us", type=float, default=dc.AIM_US, help="--timing: nominal period in us")
+    ap.add_argument("--work-us", type=float, default=dc.AIM_WORK_US, help="--timing: estimated solve and write time in us")
+    ap.add_argument("--hold", type=float, default=.5, help="--timing: fraction of the write interval to lead")
+    ap.add_argument("--fixed-hold", action="store_true", help="--timing: use the nominal period for lead")
+    ap.add_argument("--fast-aim", action="store_true", help="aim on the first close stereo ball match")
     ap.add_argument("--delay-ms", type=float, default=.95, help="--timing: measured mirror delay in ms (23:37 run)")
     ap.add_argument("--frame-us", type=float, default=450, help="--score: estimated processing time per frame in a poll (Pi 4B)")
     ap.add_argument("--q", type=float, default=dc.DEFAULT_Q, help="filter: white-jerk PSD, mm^2/s^5")
@@ -380,6 +405,8 @@ def main():
     a = ap.parse_args()
     if (a.timing or a.coverage) and (not np.isfinite(a.aim_us) or a.aim_us <= 0):
         ap.error("--aim-us must be positive")
+    if not all(np.isfinite(v) and v >= 0 for v in (a.work_us, a.hold)):
+        ap.error("--work-us and --hold must be finite and nonnegative")
     run = a.run[:-4] if a.run.endswith(".csv") else a.run
     for cdir in a.calib or ["calib/galvo-2026-12-15d-fast"]:
         S = stereo.Stereo.from_json(os.path.join(ROOT, cdir, "stereo.json"))
@@ -391,11 +418,12 @@ def main():
         if a.coverage and cal is None:
             ap.error("--coverage needs galvo.json in the calibration directory")
         coverage = Coverage(S, cal) if a.coverage else None
-        timing = TimingScore(a.aim_us, a.delay_ms * 1000, coverage=coverage) if a.timing or a.coverage else None
+        timing = (TimingScore(a.aim_us, a.delay_ms * 1000, a.work_us, coverage, a.hold, a.fixed_hold)
+                  if a.timing or a.coverage else None)
         score = AimScore(a.frame_us, cal if a.score else None, timing) if a.score or timing else None
         segs, why, per, st = replay(run, S, score=score, gate_nis=a.gate, lost_runs=a.lost_runs, a_lost_us=a.a_lost_ms * 1000,
                                     a_px=a.a_px, b_px=a.b_px, b_period_us=1e6 / a.fps, q=a.q, init_sv=a.init_sv,
-                                    init_sa=a.init_sa, reanchor_sv=a.reanchor_sv)
+                                    init_sa=a.init_sa, reanchor_sv=a.reanchor_sv, fast_aim=a.fast_aim)
         print(f"== {cdir}")
         if score:
             score.report()
@@ -412,6 +440,8 @@ def main():
         print("   tracks ended by: " + ", ".join(f"{k} {v}" for k, v in why.most_common(4)))
         print(f"   stereo reversals {st.get('bounces', 0)}")
         print(f"   candidates {st['acq']}, confirmed {st['confirm_ok']}, not confirmed {st['confirm_fail']}")
+        if a.fast_aim:
+            print(f"   fast starts {st.get('fast_starts', 0)}")
 
 
 if __name__ == "__main__":

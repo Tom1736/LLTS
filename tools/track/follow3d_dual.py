@@ -19,7 +19,7 @@ Fusion (dual_core.py): one EKF in 3D (the calibration's camera A frame, as the g
   fed by each camera's view ray at that frame's own time, the modes TRACK / ACQUIRE / CONFIRM, and
   the commands to the cameras. lost_runs (20) camera B frames in a row, or --a-lost-ms (60) without
   an accepted camera A measurement, switch to acquisition.
-Aim: predict at command completion + D + hold x --aim-us. During tracking the camera wait
+Aim: predict at command completion + D + hold x estimated write interval. During tracking the camera wait
   also wakes on the next aim deadline, even when neither camera has a frame. The delay test runs on camera B (the band
   camera, on the Pi 3B; its frames mapped onto this clock), the galvo zero pairs camera A's spot
   (whole SLOW frames while "spot 1") with camera B's newest spot; both and the background re-learn
@@ -42,7 +42,7 @@ Laser safety: the beam scans the zero grid and the delay steps at start and then
 object, so keep faces out of the area the galvo can reach.
 
 usage: follow3d_dual.py [--fps 300] [--q MM2_S5] [--lost-runs 20] [--a-lost-ms 60] [--lead-ms D | --no-delay-test]
-                        [--aim-us 1500] [--remote-offset-us 0] [--snap [FILE]] [follow3d_crop.py's options] [-- acam options]
+                        [--aim-us 1500] [--fast-aim] [--remote-offset-us 0] [--snap [FILE]] [follow3d_crop.py's options] [-- acam options]
 """
 import argparse
 import collections
@@ -508,6 +508,32 @@ def wait_bg(stream, t_sent, wait_s=0.6):
     return "background: camera stream ended"
 
 
+class MirrorAim:
+    """Closed-form inverse for the calibrated, centred two-mirror head."""
+    def __init__(self, g):
+        # Work in the head's rolled CAD axes, with the origin at mirror 2.
+        self.axes = np.stack((g.a2, g.a1, np.cross(g.a2, g.a1)))
+        self.origin = g.m2
+        self.gap = float(np.linalg.norm(g.m2 - g.m1))
+        # The general model also supports a shifted or tilted input beam.
+        centred = (np.allclose(g.ld, g.a2, atol=1e-12, rtol=0) and
+                   np.linalg.norm(np.cross(g.m1 - g.lo, g.ld)) < 1e-9)
+        self.fallback = None if centred else FastAim(g)
+
+    def angles_for(self, p, guess=(0., 0.)):
+        if self.fallback:
+            return self.fallback.angles_for(p, guess)
+        x, y, z = self.axes @ (p - self.origin)
+        # Mirror 1 steers in X. The ray already moves gap*tan(2*a)
+        # sideways before reaching mirror 2. Mirror 2 preserves that
+        # component and rotates the other component into the YZ plane.
+        a = .5 * math.atan2(x, self.gap + math.hypot(y, z))
+        b = .5 * math.atan2(z, y)
+        if not (abs(a) < FastAim.MAX_ANGLE and abs(b) < FastAim.MAX_ANGLE):
+            return math.nan, math.nan
+        return a, b
+
+
 class AimLoop:
     """One owner of the DAC. Camera batches and timer wakes share the same
     predictor, freshness checks, jump guard and write rate limit."""
@@ -518,12 +544,13 @@ class AimLoop:
         self.laser, self.guard, self.delay = laser, guard, delay
         self.moves, self.clock = moves, clock
         self.lo, self.hi = map(float, args.range.split(","))
-        self.aim = FastAim(cal.g)
+        self.aim = MirrorAim(cal.g)
+        self.cadence = dc.AimCadence(args.aim_us, not args.fixed_hold)
         self.angles, self.side = (0., 0.), (0., 0.)
         self.due = -math.inf
         self.armed = False
-        self.work_us = 700.  # solve plus DAC write, refined on each move
-        self.leads = []
+        self.work_us = dc.AIM_WORK_US
+        self.leads, self.write_gaps = [], []
         self.coast = self.between = self.streak = 0
 
     def timeout(self):
@@ -534,6 +561,7 @@ class AimLoop:
     def stop(self):
         self.armed = False
         self.streak = 0
+        self.cadence.reset()
         self.laser.set(False)
 
     def tick(self, F, frame, used):
@@ -546,7 +574,8 @@ class AimLoop:
             return None
         # Skip elapsed deadlines. Never issue a burst to catch up.
         self.due = start + a.aim_us
-        target = start + self.work_us + self.delay + a.hold * a.aim_us
+        hold_us = a.hold * self.cadence.interval
+        target = start + self.work_us + self.delay + hold_us
         p = F.aim_point(target, COAST_US, predict=not a.no_predict)
         if p is None:
             self.stop()
@@ -585,7 +614,7 @@ class AimLoop:
                                          f"(> the {a.aim_us / 1000:.1f} ms aim period; the Pi stalled)")
             self.stop()
             return None
-        if now + self.delay + a.hold * a.aim_us > min(F.t_a_used, F.t_b_used) + F.a_age:
+        if now + self.delay + hold_us > min(F.t_a_used, F.t_b_used) + F.a_age:
             self.stop()
             return None
         self.armed = not a.no_predict
@@ -594,6 +623,9 @@ class AimLoop:
         if step > .002:
             g.move(tx, ty)
             done = self.clock()
+            if self.cadence.last is not None:
+                self.write_gaps.append(done - self.cadence.last)
+            self.cadence.written(done)
             self.work_us += .1 * (min(done - start, 2 * a.aim_us) - self.work_us)
             self.side = side
             lead = (target - F.ekf.t) / 1000
@@ -603,6 +635,9 @@ class AimLoop:
             result = p, lead
             self.moves.write(f"{start}\t{done}\t{target:.0f}\t{F.ekf.t:.0f}\t{int(not frame)}\t"
                              f"{p[0]:.2f}\t{p[1]:.2f}\t{p[2]:.2f}\t{g.x:.4f}\t{g.y:.4f}\n")
+        else:
+            # Time spent stationary in the DAC deadband isn't scheduling lag.
+            self.cadence.reset()
         self.streak += 1
         if self.streak >= 2:
             self.laser.set(True)
@@ -672,7 +707,9 @@ def main():
     ap.add_argument("--fps", type=float, default=300, help="camera B's frame rate (fastcam.sh -f on the Pi 3B; must match). 300: at 400 the Pi 3B has no headroom (2.5 ms a frame, ~2.1 ms used)")
     ap.add_argument("--a-max-fps", type=float, default=400, help="cap camera A's fast mode (acam -M; 0 = its "
                     "maximum, ~805 fps): this Pi's Python fusion keeps up with ~400 camera A lines a second")
-    ap.add_argument("--aim-us", type=float, default=dc.AIM_US, help="prediction period in us, including between frames (default %(default)g)")
+    ap.add_argument("--aim-us", type=float, default=dc.AIM_US, help="minimum aim period in us, including between frames (default %(default)g)")
+    ap.add_argument("--fast-aim", action="store_true", help="experimental: aim on the first close stereo ball match, "
+                    "add velocity on the next detection and acceleration on the third")
     ap.add_argument("--range", default="0,10.0", help="DAC limits, V (default: the DAC's whole 0-10 V range)")
     ap.add_argument("--max-step", type=float, default=0, help="largest DAC change per command, V (0 = no limit)")
     jump_guard.add_args(ap)
@@ -688,7 +725,8 @@ def main():
     ap.add_argument("--confirm-ms", type=float, default=50.0, help="CONFIRM: how long camera B gets to find the candidate")
     ap.add_argument("--remote-offset-us", type=float, default=0.0, help="the Pi 3B's frames on this clock: optical offset between the Pis, us (timing_check.py, 2026-12-15: +5..+18, within noise; see dual_core.py)")
     ap.add_argument("--lead-ms", type=float, default=None, help="use this D instead of the delay test, ms")
-    ap.add_argument("--hold", type=float, default=0.5, help="aim this many aim periods (--aim-us) after the command shows")
+    ap.add_argument("--hold", type=float, default=0.5, help="lead by this fraction of the estimated write interval after mirror response")
+    ap.add_argument("--fixed-hold", action="store_true", help="use --aim-us instead of measured write spacing for --hold")
     ap.add_argument("--no-predict", action="store_true", help="aim at the filter's latest position, not ahead")
     ap.add_argument("--no-delay-test", action="store_true", help="skip the delay test (D = --lead-ms or %g ms)" % DEFAULT_LEAD_MS)
     ap.add_argument("--delay-steps", type=int, default=40)
@@ -763,6 +801,8 @@ def main():
     a = ap.parse_args()
     if not math.isfinite(a.aim_us) or a.aim_us <= 0:
         ap.error("--aim-us must be positive")
+    if not math.isfinite(a.hold) or a.hold < 0:
+        ap.error("--hold must be finite and nonnegative")
     guard = jump_guard.from_args(a)
     lo, hi = (float(v) for v in a.range.split(","))
     zlo, zhi = (float(v) for v in a.depth.split(","))
@@ -776,7 +816,7 @@ def main():
     F = dc.Fusion(S, q=a.q, a_px=a.a_px, b_px=a.b_px, lost_runs=a.lost_runs, gate_nis=a.gate,
                   remote_offset_us=a.remote_offset_us, depth=(zlo, zhi), init_gap=a.init_gap,
                   confirm_us=a.confirm_ms * 1000, a_lost_us=a.a_lost_ms * 1000, b_period_us=period_us,
-                  acam_cal="B", local="A")
+                  acam_cal="B", local="A", fast_aim=a.fast_aim)
 
     for s in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(s, _exit)
@@ -917,10 +957,13 @@ def main():
             else:
                 CON.say(f"WARNING: delay test failed, using D = {D / 1000:.2f} ms")
             phase_done("delay test")
-        print(f"lead: D {D / 1000:.2f} ms + hold {a.hold:g} x {a.aim_us / 1000:.2f} ms", file=sys.stderr, flush=True)
+        CON.say(f"Aim period {a.aim_us / 1000:.2f} ms minimum, lead {D / 1000:.2f} ms + "
+                f"{a.hold:g} × {'fixed period' if a.fixed_hold else 'measured write interval'}")
         print(f"start-up {time.monotonic() - T_PROGRAM:.1f} s since the program started: "
               + ", ".join(f"{k} {v:.1f}" for k, v in phases), file=sys.stderr, flush=True)
         if not a.delay_only:
+            if a.fast_aim:
+                CON.say("Fast aim enabled. A single close stereo ball match can move the galvo.")
             CON.say(f"TRACKING (ready {time.monotonic() - T_PROGRAM:.1f} s after start, delay {D / 1000:.2f} ms); Ctrl-C to stop")
         if a.delay_only:
             return
@@ -955,10 +998,10 @@ def main():
                     (nis_a if cam_n == "A" else nis_b).append(row["nis"])
                 if not batch_end and not F.ready():
                     timer.stop()
-            # Consume all data from the poll first. A timeout has no frame,
-            # cannot count as a measurement, and never changes fusion state.
+            # Give the first fast match its own tick even inside a batch. The normal
+            # write deadline still applies when we reach the end of the poll.
             move = None
-            if batch_end:
+            if batch_end or (fr is not None and F.row.get("fast_start")):
                 move = timer.tick(F, fr is not None, bool(fr is not None and F.row.get("used")))
             if fr is not None:
                 aimP, lead = move or (None, math.nan)
@@ -1039,6 +1082,10 @@ def main():
           f"median lead {med(timer.leads)} ms; galvo left at {galvo.x:.2f} {galvo.y:.2f}; laser {laser.summary()}; "
           f"log {a.log}, moves {moves_path}", file=sys.stderr)
     print(guard.summary() if guard is not None else "jump guard off (--no-jump-guard)", file=sys.stderr)
+    if timer.write_gaps and sum(timer.write_gaps) > 0:
+        median, p95 = np.percentile(timer.write_gaps, [50, 95]) / 1000
+        hz = 1e6 * len(timer.write_gaps) / sum(timer.write_gaps)
+        CON.say(f"Consecutive galvo writes averaged {hz:.0f} Hz (median gap {median:.2f} ms, p95 {p95:.2f} ms)")
     msg = report.end()
     if msg:
         CON.say(msg)

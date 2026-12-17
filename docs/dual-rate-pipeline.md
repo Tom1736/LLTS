@@ -81,7 +81,7 @@ The Pi 3B's frames (fastcam) come onto this clock through the shared 10 Hz pulse
 - **Why the miss is small:** the cameras sit 165 mm apart, so one camera's horizontal measurement mixes sideways position and depth. A depth error of d turns into about d × 165 / distance of sideways miss (~1/11 at 1.9 m). Vertical needs no depth. With both cameras fast, the depth is pinned well.
 - **Depth anchor:** the first camera A blob after a start triangulates with camera B's ray at that same moment.
 - **Camera A steering:** camera A finds its own way in FAST. It gets a `pred` (the filter projected into camera A at its next frame, with a 3σ window) when it missed, when it is in SLOW, or when it follows something other than the blob the filter took; at most one per 4 ms.
-- **When it aims:** at most once per `--aim-us` (1.5 ms), after fusing any waiting frames or on a timer between frames. Each track must pass the ball-size check. Both cameras must have agreed within 25 ms of the predicted command time and the position σ must be small.
+- **Aim timing.** The minimum interval between attempts is 1 ms (`--aim-us 1000`). Both cameras must have agreed within 25 ms of the predicted command time and each track must pass the size check. Normal acquisition also waits for the position uncertainty to settle.
 
 ## Laser switch (GPIO 26)
 Since 2026-12-10 the laser is switched by GPIO 26 on the Pi 4B (header pin 37, high = on; [hardware-setup.md](hardware-setup.md)). `follow3d_dual.py` drives it (`--laser-gpio`, through `gp8403.Marker` like `tools/dac/laser_blink.py`):
@@ -127,7 +127,7 @@ Since 2026-12-10 the laser is switched by GPIO 26 on the Pi 4B (header pin 37, h
 5. Then with the galvo: `./tools/track/start_dual.sh` runs the zero (acam's spot in SLOW frames at 9.75 ms and gain 64, fastcam's in its sweeping band) and the delay test (on fastcam, timestamps mapped to the Pi 4B). If the zero fails, `--no-zero` uses the last good zero.
 
 **Options worth knowing** (`follow3d_dual.py`, passed through `start_dual.sh`):
-- `--no-aim`, `--calib`, `--laser-gpio` (26; −1 = don't switch), `--laser-always-on`, `--aim-us` (1500), `--lost-runs` (20 camera B frames; 5 until 2026-12-15), `--a-lost-ms` (60), `--remote-offset-us` (0, measured 2026-12-15), `--confirm-ms`, `--q`, `--a-px`, `--b-px`, `--no-jump-guard` / `--jump-guard` (the galvo flip-flop guard, below). `--zero-required` now only matters for `--startup zero`; a failed recal always stops.
+- `--no-aim`, `--calib`, `--laser-gpio` (26; −1 = don't switch), `--laser-always-on`, `--aim-us` (1000), `--hold` (0.5), `--fixed-hold`, `--fast-aim`, `--lost-runs` (20 camera B frames; 5 until 2026-12-15), `--a-lost-ms` (60), `--remote-offset-us` (0, measured 2026-12-15), `--confirm-ms`, `--q`, `--a-px`, `--b-px`, `--no-jump-guard` / `--jump-guard` (the galvo flip-flop guard, below). `--zero-required` now only matters for `--startup zero`; a failed recal always stops.
 - acam options after `--`: `-W` misses to SLOW (2), `-x` SLOW misses to drop (5), `-g` / `-j` gains (248 / 200 in dual mode), `-M` FAST frame-rate cap, `-Y` tallest band (240).
 - fastcam options: append to `fastcam.sh`'s command line on the Pi 3B (`-A`: rewrite the band every frame).
 
@@ -368,7 +368,7 @@ python3 -B tools/track/test_dual.py
 
 In `recordings/track_20261216_233719`, the 2.5 ms limit only allowed an aim after a camera poll. Even moves labelled as coasting waited for a frame. Within each track, the intervals between polls with moves had median 3.29 ms and p95 6.00 ms, including tracking gaps. The CSV records the read time of the poll. It lacks a separate write timestamp.
 
-**Command timing.** `follow3d_dual.AimLoop` now wakes the camera wait at the next command deadline. The same loop handles camera arrivals and timer wakes. Pending frames are fused first. A timeout predicts from the last filter state without advancing the filter or counting a camera miss. The nominal period is 1,500 µs, configurable with `--aim-us`. Busy batches can delay a deadline. Missed ticks are skipped, with no catch-up burst.
+**Command timing.** `follow3d_dual.AimLoop` now wakes the camera wait at the next command deadline. The same loop handles camera arrivals and timer wakes. Pending frames are fused first. A timeout predicts from the last filter state without advancing the filter or counting a camera miss. The original nominal period was 1,500 µs. See “Adaptive prediction lead” below for the current settings. Busy batches can delay a deadline. Missed ticks are skipped, with no catch-up burst.
 
 The target time includes the estimated solve and write time, the measured mirror delay (0.95 ms here) and half the nominal period by default. The estimate follows actual solve and write durations. Both cameras still need accepted observations within 25 ms of the target time. The voltage limits, deadband, jump guard and startup calibration are unchanged. The normal laser mode is still always on, including when writes stop.
 
@@ -424,6 +424,53 @@ These estimates reuse the original camera searches and assume nominal mirror geo
 d=recordings/track_20261217_154902
 python3 -B tools/track/replay_dual.py "$d"/*.csv --calib "$d"/recal* --coverage --frame-us 600 --delay-ms 0.85
 python3 -B tools/track/test_dual.py
+```
+
+## Experimental fast aim, 2026-12-17
+
+Run `tools/track/start_dual.sh --fast-aim` to try it for one session. Omit the flag for ordinary tracking. The option also works with `sim_dual.py` and `replay_dual.py`.
+
+Camera B can start a track on the first detection along camera A's predicted ray. The pair must pass the existing depth, freshness and ball-size checks. The rays must pass within 6 mm up to 1 m, scaled by distance beyond that. A weaker match still goes through ordinary confirmation. Fast aim skips the wait for the filter's position uncertainty to settle.
+
+1. On the first close match, aim at the current filtered 3D position, even if camera A already estimated velocity. Issue the request immediately, including partway through a batch.
+2. On the next accepted exposure from either camera, add velocity times the lead time.
+3. From the third distinct exposure onward, include acceleration using the existing filter. Later observations refine all three estimates.
+
+Misses, rejected blobs, duplicate timestamps and timer ticks do not advance the prediction. Losing the track resets it. The deadline, voltage limits, jump guard and laser switching rules still apply. A false match can now move the galvo on a single pair.
+
+**Offline comparison.** Across the four recordings in the preceding section, 37 fast starts had an aim in both modes for the same acquisition candidate. The median first modeled mirror response came 8.7 ms earlier. Six more fast starts had no corresponding normal-mode aim. The recordings cannot establish whether those extra starts were correct. With 600 µs per frame, 600 µs for solve and write, and 0.85 ms mirror delay, modeled coverage within 20 mm changed as follows.
+
+| Recording | Normal | Fast aim |
+|---|---:|---:|
+| 20261216_230405 | 996/1,144 | 1,004/1,144 |
+| 20261216_233719 | 1,252/1,383 | 1,249/1,383 |
+| 20261217_000103 | 506/601 | 511/601 |
+| 20261217_154902 | 2,508/2,727 | 2,514/2,727 |
+
+These figures use the current replay code in both modes and the original camera searches. They do not measure the physical spot.
+
+## Adaptive prediction lead, 2026-12-17
+
+The dual tracker now estimates how long each command will remain in effect. It predicts through the solve and DAC write, the measured mirror delay, and half the estimated interval until the next write. The last term uses `--hold` (default 0.5). The minimum interval between attempts is now 1,000 µs. The estimate only affects prediction, so a busy poll cannot slow down the scheduler. Fast aim remains optional and still suppresses motion lead on the first stereo fix.
+
+Each completed write contributes 25% to a moving average of write intervals. At default settings, samples are limited to 1–3.5 ms and pauses over 6 ms reset the estimate. Losing readiness or staying inside the DAC deadband also resets it. The end-of-run summary reports the mean rate, median gap and 95th percentile gap for consecutive writes. For a comparison with the previous schedule and hold, use `--aim-us 1500 --fixed-hold`.
+
+For a centred input beam the tracker solves both mirror angles directly in the rolled head coordinate system. Shifted and tilted beams retain the iterative solver. The regression tests compare both solutions across 315 points. The voltage limits, jump guard, freshness checks and camera settings are unchanged.
+
+**Pi 4B test with simulated DAC.** Replaying a 280 ms section of the last throw in `track_20261217_172218` with 350 µs simulated DAC time and 430 µs per frame for I/O and logging gave these medians over repeated trials. The Pi ran the real fusion and angle calculations. The timing model reused recorded poll times and simulated the other costs.
+
+| Configuration | Writes in 280 ms | Median gap | 95th percentile gap |
+|---|---:|---:|---:|
+| Previous, 1,500 µs | 112 | 2.62 ms | 3.87 ms |
+| Adaptive, 1,000 µs | 155.5 | 1.61 ms | 3.09 ms |
+| Adaptive with fast aim, 1,000 µs | 156 | 1.63 ms | 3.06 ms |
+
+In a separate offline coverage replay of that entire run, the modeled beam passed within 20 mm at 1,148 of 1,232 reachable samples with the old settings and 1,158 with the new settings. This uses 800 µs per frame and a step at the mirror midpoint. Physical spot accuracy and sustained write rate still need a live run.
+
+```sh
+d=recordings/track_20261217_172218
+python3 -B tools/track/replay_dual.py "$d"/*.csv --calib "$d"/recal* --coverage --frame-us 800 --delay-ms 0.88 --aim-us 1500 --fixed-hold --work-us 630
+python3 -B tools/track/replay_dual.py "$d"/*.csv --calib "$d"/recal* --coverage --frame-us 800 --delay-ms 0.88
 ```
 
 ## Open points, to check on the hardware

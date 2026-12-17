@@ -118,6 +118,7 @@ def main():
     ap.add_argument("--calib", default="calib/galvo-2026-12-15d-fast")
     ap.add_argument("--a-offset-err-us", type=float, default=0.0, help="error in the A clock offset the fusion assumes")
     ap.add_argument("--aim-us", type=float, default=dc.AIM_US, help="prediction period (follow3d_dual --aim-us)")
+    ap.add_argument("--fast-aim", action="store_true", help="aim on the first close stereo ball match")
     ap.add_argument("--hold", type=float, default=0.5, help="aim this many aim periods after the command shows")
     ap.add_argument("--slow", action="store_true", help="slow movement at 580 mm instead of 1.4-2.4 m")
     ap.add_argument("--q", type=float, default=dc.DEFAULT_Q)
@@ -134,7 +135,8 @@ def main():
     S = dc.stereo.Stereo.from_json(os.path.join(HERE, "..", "..", a.calib, "stereo.json"))
     b_period = 1e6 / a.fps
     trajectory = slow_ball if a.slow else ball
-    F = dc.Fusion(S, remote_offset_us=PI_OFFSET + a.a_offset_err_us, b_period_us=b_period, lost_runs=20, q=a.q)
+    F = dc.Fusion(S, remote_offset_us=PI_OFFSET + a.a_offset_err_us, b_period_us=b_period, lost_runs=20,
+                  q=a.q, fast_aim=a.fast_aim)
     A = CamA(rnd, a.a_fast_us, a.a_miss, a.a_noise)
     t0, end = 1e6, 1e6 + a.seconds * 1e6
     occluded = lambda t: t0 + 2.5e6 <= t < t0 + 2.9e6  # noqa: E731
@@ -207,7 +209,9 @@ def main():
             cpu["A"][1] += 1
         if F.ready() and due is None:
             ready += 1
-            lead = 850 + 600 + a.hold * a.aim_us             # D + solve/write + hold x aim period
+            # Ideal timer with no processing jitter. The measured interval is
+            # always the requested period here. replay_dual models busy polls.
+            lead = 850 + dc.AIM_WORK_US + a.hold * a.aim_us
             P = F.aim_point(arrive + lead)
             if P is not None:
                 due = arrive + a.aim_us

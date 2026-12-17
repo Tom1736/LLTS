@@ -43,7 +43,8 @@ Modes:
            follows the blob nearest to it (CONFIRM).
   CONFIRM  a camera B blob whose ray meets the candidate's (gap, depth), at the same 3D point in
            confirm_frames camera B frames in a row, starts the filter (TRACK). Nothing within
-           confirm_us: that candidate is rejected for a while, ACQUIRE.
+           confirm_us: that candidate is rejected for a while, ACQUIRE. With fast_aim a close,
+           fresh, ball-sized match can start tracking and aiming on the first B frame.
 """
 import math
 import os
@@ -62,7 +63,9 @@ EXTRA_T = (int, int, float, int, float, float, float, int, int, float, int, int,
 EXTRA_D = (0, 0, 1.0, 0, -1.0, -1.0, 0.0, 0, 0, -1.0, 0, 0, 0, 0, 0, 0, 0, 0.0)
 MATCH_EDGE_US = 50_000       # the two Pis' edges are the same edge if their realtimes are this close
 DEFAULT_Q = 1e9              # white-jerk PSD (mm^2/s^5), see docs/dual-rate-pipeline.md
-AIM_US = 1500.0              # nominal command period, independent of camera arrivals
+AIM_US = 1000.0              # minimum time between aim attempts, independent of camera arrivals
+AIM_WORK_US = 450.0         # initial estimate for angle solve + DAC write, refined live
+CLOSE_GAP_MM = 6.0           # stereo ray gap for immediate aim, scaled by depth beyond 1 m
 EXPO_REF = 1000.0            # frame times are in the convention of a 1 ms exposure's timestamp
 # Measured optically 2026-12-14 (timing_check.py, laser dot on a 2 Hz sine, 4 runs): camera A's
 # SLOW frames (9.75 ms) are 1.73-2.05 ms later than "timestamp - (exposure - 1 ms) / 2" says, for
@@ -191,6 +194,33 @@ def order_batch(batch, clock):
         return ts - expo_shift(fr["expo"]) if ts is not None else -math.inf
 
     return sorted(batch, key=key)
+
+
+class AimCadence:
+    """Estimate the time a moving command will be held, from completed writes.
+
+    Scheduling still uses the requested period. Tracking a slower observed rate
+    in the scheduler itself would make each late wake delay the next one too.
+    """
+    def __init__(self, period, adaptive=True):
+        self.period, self.adaptive = period, adaptive
+        self.reset()
+
+    def reset(self):
+        self.interval = self.period
+        self.last = None
+
+    def written(self, done):
+        if self.adaptive and self.last is not None:
+            dt = done - self.last
+            # Ignore pauses. Bound the influence of a busy poll, and never
+            # extrapolate an entire stall into the next command.
+            if 0 < dt <= max(6000., 3 * self.period):
+                sample = max(self.period, min(dt, 3500.))
+                self.interval += .25 * (sample - self.interval)
+            else:
+                self.interval = self.period
+        self.last = done
 
 
 def tracking_codes(cal, angles, current, direction, travel=0.2):
@@ -380,7 +410,8 @@ class Fusion:
                  depth=(200.0, 6000.0), init_gap=40.0, confirm_us=50_000, a_slow_us=10_000.0, a_age_us=25_000.0,
                  b_old_us=25_000.0, b_period_us=2_500.0, margin_a=20.0, hint_us=20_000, pred_a_us=4_000, reject_us=1_000_000,
                  confirm_frames=2, a_lost_us=60_000.0, b_lost_us=60_000.0, acam_cal="B", local="A",
-                 init_sv=3000.0, init_sa=3e4, reanchor_sv=1500.0, assoc_us=4000.0, assoc_gap=3.0, assoc_mm_per_ms=2.0):
+                 init_sv=3000.0, init_sa=3e4, reanchor_sv=1500.0, assoc_us=4000.0, assoc_gap=3.0, assoc_mm_per_ms=2.0,
+                 fast_aim=False):
         """acam_cal: the stereo calibration's camera ("A" or "B") that camera A (acam, the switching
         full-resolution camera) is; camera B (fastcam, 640x400 bands) is the other one. local: the
         camera ("A" or "B") on this Pi, whose frames give the clock; the other is remote.
@@ -396,7 +427,10 @@ class Fusion:
         self.t_a_start = None        # TRACK start, for camera A's loss rule
         self.hint_us, self.pred_a_us, self.reject_us, self.confirm_frames = hint_us, pred_a_us, reject_us, confirm_frames
         self.cand_vel = (0., 0.)     # acam pixels/us during confirmation
+        self.cand_area = 0           # area of the A blob that supplied the current candidate ray
         self.cand_hits = []          # CONFIRM: (t, P, pixel) of B frames that agreed
+        self.fast_aim = fast_aim
+        self.aim_times = set()       # first three distinct exposures, starting with the stereo fix
         # start of a track: speed / acceleration uncertainty (1 sigma, mm/s, mm/s^2), and the speed's
         # after camera A's first frame re-places the depth (reanchor)
         self.init_sv, self.init_sa, self.reanchor_sv = init_sv, init_sa, reanchor_sv
@@ -548,6 +582,7 @@ class Fusion:
             self.stats["lost" if self.mode == TRACK else "confirm_fail"] += 1
         self.mode = ACQUIRE
         self.cand = None
+        self.aim_times.clear()
         self.a_ref = None
         self.pending_anchor = None
         self.turn_samples.clear()
@@ -615,7 +650,7 @@ class Fusion:
         if not cands or not 2000 <= dt <= 30000:
             return []
         pu, pv = self._candidate_at(t)
-        x, y = min(cands, key=lambda xy: math.hypot(xy[0] - pu, xy[1] - pv))
+        x, y, area = min(cands, key=lambda xy: math.hypot(xy[0] - pu, xy[1] - pv))
         moving = self.cand_vel != (0., 0.)
         # First displacement may be large (25-35 px per 10 ms in the throws).
         # Once moving, associate in a smaller window about the extrapolation.
@@ -624,6 +659,7 @@ class Fusion:
             return []
         du, dv = (x - u) / dt, (y - v) / dt
         self.cand = (x, y, t, until)
+        self.cand_area = area
         if math.hypot(x - u, y - v) < max(4., 0.0005 * dt):
             self.cand_vel = (0., 0.)
             return []
@@ -813,7 +849,7 @@ class Fusion:
                     self.b_area = fr["cands"][i][2]
                 if bounced:
                     out += self._pred_a(now, slow=not self.last_a_fast)
-                self.t_meas = max(self.t_meas or t, t)
+                self._measured(t)
                 # camera B should follow this blob
                 u, v = cands[i]
                 r = max(fr["tr"], 6.0)
@@ -838,22 +874,30 @@ class Fusion:
                     self.last_hint["B"] = now
                     out.append(("B", f"hint {u:.1f} {v:.1f} 12.0"))
         elif self.mode == CONFIRM:
-            uA, vA, _, until = self.cand
+            uA, vA, ta, until = self.cand
             za = self.zA(*self._candidate_at(t))
             best = None
+            fast = False
             for u, v, area in fr["cands"]:
                 P, gap = self.triangulate(za, self.zB(u, v))
                 scale = max(1.0, P[2] / 1000.0)
-                if self.depth[0] <= P[2] <= self.depth[1] and gap < self.init_gap * scale and (best is None or gap < best[1]):
+                if not (self.depth[0] <= P[2] <= self.depth[1] and gap < self.init_gap * scale):
+                    continue
+                # A close pair can stand in for the usual independent A depth check.
+                # Prefer it over an even closer ray from an implausibly sized blob.
+                good = (self.fast_aim and now <= until and now - min(ta, t) <= self.a_age
+                        and gap <= CLOSE_GAP_MM * scale and self._ball_size(self.cand_area, area, P[2]))
+                if best is None or (good and not fast) or (good == fast and gap < best[1]):
                     best = (P, gap, (u, v), area)
+                    fast = good
             if best is not None:
                 P, gap, (u, v), area = best
-                # the same 3D point (within what the object can move) in confirm_frames camera B
-                # frames in a row: a single blob that happens to lie on the view ray doesn't start it
-                if self.cand_hits and not self._consistent(self.cand_hits[-1], t, P):
+                # Ordinary confirmation needs consistent B hits. A fast start uses just
+                # this pair, without replaying earlier, weaker matches into the filter.
+                if fast or (self.cand_hits and not self._consistent(self.cand_hits[-1], t, P)):
                     self.cand_hits = []
                 self.cand_hits.append((t, P, (u, v)))
-            if best is not None and len(self.cand_hits) >= self.confirm_frames:
+            if best is not None and (fast or len(self.cand_hits) >= self.confirm_frames):
                 P, gap, (u, v), area = best
                 # sideways the two rays pin it down; the depth comes from frames up to confirm_us
                 # apart, so start it loose (a loose sideways start let random camera A blobs in)
@@ -863,13 +907,14 @@ class Fusion:
                 # still in readout. Start history at the preceding A ray
                 # so it can anchor depth at its actual exposure time.
                 start, pos = t, P
-                if (velocity is not None and math.hypot(*self.cand_vel) >= .0015
-                        and 0 < t - self.cand[2] <= self.a_age and gap <= 5 * k):
-                    start = self.cand[2]
-                    pos = P - velocity * ((t - start) / 1e6)
+                moving = velocity is not None and math.hypot(*self.cand_vel) >= .0015 and gap <= 5 * k
+                if 0 < t - ta <= self.a_age and (fast or moving):
+                    start = ta
+                    if velocity is not None:
+                        pos = P - velocity * ((t - start) / 1e6)
                 self.ekf.reset(start, pos, sp=5.0 * k, sz=60.0 * k * k, sv=self.init_sv, sa=self.init_sa,
                                velocity=velocity)
-                if start < t:
+                if start < t or (fast and ta == t):
                     self.ekf.add(start, self._hA, self.zA(uA, vA), self.RA)
                     for tb, _, pixel in self.cand_hits[:-1]:
                         if start <= tb < t:
@@ -877,10 +922,15 @@ class Fusion:
                 self.ekf.add(t, self._hB, self.zB(u, v), self.RB)
                 self.mode = TRACK
                 self.runs_missed = {"A": 0, "B": 0}
-                self.n_A, self.n_B = 0, 1
-                self.t_a_used = None
+                self.n_A, self.n_B = int(fast), 1
+                self.t_a_used = ta if fast else None
                 self.t_b_used = t
-                self.ball_size_ok = False
+                self.ball_size_ok = fast
+                if fast:
+                    self.row["fast_start"] = True
+                    self.aim_times.add(t)
+                    self.a_ref = (ta, uA, vA)
+                    self.stats["fast_starts"] = self.stats.get("fast_starts", 0) + 1
                 self.b_area = area
                 self.t_a_start = t
                 self.t_meas = t
@@ -1020,9 +1070,9 @@ class Fusion:
                         # enough to discard velocity, wait for another
                         # gated A measurement before allowing aim.
                         z = st[0][2]
-                        defer_size_check = gap > 6 * k or not .5 * z <= P[2] <= 2 * z
+                        defer_size_check = gap > CLOSE_GAP_MM * k or not .5 * z <= P[2] <= 2 * z
                         self.t_a_used = t
-                        self.t_meas = max(self.t_meas or t, t)
+                        self._measured(t)
                         self.stats["a_used"] += 1
                         self.row.update(uv=uv, used=1, event=f"depth from camera A: {P[2]:.0f} mm (gap {gap:.1f} mm)")
             self._run("A", ok, out, t)
@@ -1040,7 +1090,7 @@ class Fusion:
                     self.stats["a_used"] += 1
                     self.n_A += 1
                     self.t_a_used = max(self.t_a_used or t, t)
-                    self.t_meas = max(self.t_meas or t, t)
+                    self._measured(t)
                 else:
                     self.stats["a_old"] += 1
             elif i is not None:
@@ -1053,13 +1103,13 @@ class Fusion:
             self._reject(self.cand[0], self.cand[1], now)
             self._to_acquire(out, "candidate not confirmed: no camera B frames")
         elif self.mode == CONFIRM:
-            out += self._follow_candidate(t, now, cands)
+            out += self._follow_candidate(t, now, fr["cands"])
         elif self.mode == ACQUIRE:
             self.rejected = [r for r in self.rejected if r[2] > now]
             if fr["cmode"] in (1, 0) and cands:
-                ok = [c for c in cands if all(math.hypot(c[0] - r[0], c[1] - r[1]) > 30 for r in self.rejected)]
+                ok = [c for c in fr["cands"] if all(math.hypot(c[0] - r[0], c[1] - r[1]) > 30 for r in self.rejected)]
                 if ok:
-                    uA, vA = ok[0]                    # darkest first
+                    uA, vA, self.cand_area = ok[0]    # darkest first
                     self.cand = (uA, vA, t, now + self.confirm_us)
                     self.cand_hits = []
                     self.cand_vel = (0., 0.)
@@ -1091,17 +1141,23 @@ class Fusion:
     def _b_diameter(self, area, z):
         return 4 * math.sqrt(max(0, area) / math.pi) * z / self.KB_[1, 1]
 
-    def _ball_size(self, area_a, area_b):
+    def _ball_size(self, area_a, area_b, z=None):
         """Rough equivalent diameters in mm at the corrected stereo depth.
         Allow partial dark centres and long-exposure streaks in A. B has
         half-resolution pixels and a short exposure. Confirm size once
         per track so brief changes in the reflection do not interrupt it."""
-        z = self.ekf.x[2]
+        if z is None:
+            z = self.ekf.x[2]
         if area_a <= 0 or area_b <= 0:
             return False
         da = 2 * math.sqrt(area_a / math.pi) * z / self.KA_[1, 1]
         db = self._b_diameter(area_b, z)
         return 15 <= da <= 75 and 20 <= db <= 65
+
+    def _measured(self, t):
+        self.t_meas = max(self.t_meas or t, t)
+        if self.aim_times and len(self.aim_times) < 3 and t != self.cand[2]:
+            self.aim_times.add(t)
 
     def ready(self, sd_lat=10.0, sd_depth=25.0):
         """Enough to aim: tracking, camera A agreed within the last a_age_us (only
@@ -1109,12 +1165,18 @@ class Fusion:
         position is settled: sd below sd_lat mm sideways and sd_depth mm in depth up to 1 m (beyond,
         times z / 1 m and (z / 1 m)^2, like the measurement error). After a wrong start (camera A's
         candidate crossing camera B's blob at the wrong depth) this keeps the galvo still until
-        camera A has confirmed it, or it is dropped after lost_runs camera A frames."""
-        if not (self.mode == TRACK and self.ekf.n >= 3 and self.n_A >= 1 and self.t_a_used is not None):
+        camera A has confirmed it, or it is dropped after lost_runs camera A frames.
+        Fast aim accepts a close initial A/B pair as the depth check and skips the wait
+        for covariance to settle. Both modes check freshness again at command time."""
+        if not (self.mode == TRACK and self.ekf.n and self.n_A >= 1 and self.t_a_used is not None):
             return False
         if not self.ball_size_ok:
             return False
         if self.ekf.t - self.t_a_used > self.a_age + expo_shift(self.expo_A):
+            return False
+        if self.fast_aim:
+            return True
+        if self.ekf.n < 3:
             return False
         x, P = self.ekf.x, self.ekf.P
         k = max(1.0, x[2] / 1000.0)
@@ -1128,7 +1190,15 @@ class Fusion:
         # against the time the command will show, including any queue delay.
         if self.t_b_used is None or t_aim - min(self.t_a_used, self.t_b_used) > self.a_age:
             return None
-        P = self.ekf.at(t_aim)[0] if predict else self.ekf.x[:3]
+        # The EKF can already have a velocity from A's acquisition frames.
+        # Limit the lead, not the filter: repeated timer ticks don't add evidence.
+        x = self.ekf.x
+        if not predict or len(self.aim_times) == 1:
+            P = x[:3]
+        elif len(self.aim_times) == 2:
+            P = x[:3] + x[3:6] * ((t_aim - self.ekf.t) / 1e6)
+        else:
+            P = self.ekf.at(t_aim)[0]
         if not self.depth[0] <= P[2] <= self.depth[1]:
             return None
         return P

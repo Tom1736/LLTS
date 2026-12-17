@@ -15,8 +15,8 @@ import numpy as np
 import dual_core as dc
 import galvo
 from console import Console
-from follow3d_dual import AimLoop, DualStream, TrackReport, acam_exposure
-from replay_dual import Coverage
+from follow3d_dual import AimLoop, DualStream, FastAim, MirrorAim, TrackReport, acam_exposure
+from replay_dual import AimScore, Coverage, TimingScore, replay
 from sim_dual import line
 from snap_view import HDR
 
@@ -87,6 +87,96 @@ class DualTests(unittest.TestCase):
             f.t_a_used, f.t_b_used = a, b
             self.assertIsNone(f.aim_point(35000))
 
+    def observe_ball(self, f, cam, dt, x, area=None, offset=0):
+        t = 100000 + dt
+        a, b = f.project(np.array([x, 0., 2000.]))
+        u, v = a if cam == "A" else b
+        if area is None:
+            area = 220 if cam == "A" else 55
+        blobs = [] if area == 0 else [(u, v + offset)]
+        fr = dc.parse_dual(line(dt, t, blobs, 1, 100000, dt, 1000, area=area))
+        return (f.on_a if cam == "A" else f.on_b)(fr, t + 1000)
+
+    def test_fast_aim_stages_lead_on_accepted_exposures(self):
+        f = dc.Fusion(self.S, fast_aim=True)
+        # A already estimates 3 m/s while B moves its band. Use the updated A area.
+        self.observe_ball(f, "A", 0, 0, area=1)
+        self.observe_ball(f, "A", 10000, 30)
+        self.assertIsNone(f.aim_point(112000))
+        self.assertIn(("B", "track"), self.observe_ball(f, "B", 13000, 39))
+        self.assertTrue(f.row["fast_start"])
+        self.assertEqual(f.t_a_used, 110000)
+        self.assertGreater(f.ekf.x[3], 2500)
+        np.testing.assert_allclose(f.aim_point(119000), [39, 0, 2000], atol=1)
+        np.testing.assert_array_equal(f.aim_point(120000), f.ekf.x[:3])
+        self.assertIsNone(f.aim_point(135001))  # A expires before B
+
+        self.observe_ball(f, "B", 14000, 42, area=0)
+        self.observe_ball(f, "A", 15000, 500)
+        self.assertFalse(f.row["used"])
+        np.testing.assert_array_equal(f.aim_point(121000), f.ekf.x[:3])
+
+        # Simultaneous observations refine one position. They do not give
+        # two independent time steps from which to extrapolate acceleration.
+        for cam in "BA":
+            self.observe_ball(f, cam, 16000, 48.15)
+            self.assertTrue(f.row["used"])
+            x = f.ekf.x
+            self.assertGreater(x[3], 2500)
+            np.testing.assert_array_equal(f.aim_point(122000), x[:3] + .006 * x[3:6])
+        self.observe_ball(f, "B", 19000, 58)
+        x = f.ekf.x
+        self.assertGreater(x[6], 0)
+        np.testing.assert_allclose(f.aim_point(125000), x[:3] + .006 * x[3:6] + .5 * .006**2 * x[6:])
+        np.testing.assert_array_equal(f.aim_point(125000, predict=False), x[:3])
+
+    def test_fast_aim_requires_good_stereo(self):
+        for fast, dt, area, offset in [(False, 3000, 55, 0), (True, 3000, 1, 0),
+                                        (True, 3000, 55, 6), (True, 26000, 55, 0)]:
+            with self.subTest(fast=fast, dt=dt, area=area, offset=offset):
+                f = dc.Fusion(self.S, fast_aim=fast)
+                self.observe_ball(f, "A", 0, 0)
+                self.observe_ball(f, "B", dt, 0, area=area, offset=offset)
+                self.assertEqual(f.mode, dc.CONFIRM)
+                self.assertIsNone(f.aim_point(100000 + dt + 3000))
+
+    def test_fast_aim_first_command_and_reacquisition(self):
+        f = dc.Fusion(self.S, fast_aim=True, lost_runs=1)
+        cal = galvo.Calibration.from_dict(json.loads((CAL / "galvo.json").read_text()))
+        args = SimpleNamespace(range="0,10.0", max_step=0, no_aim=False,
+                               no_predict=False, aim_us=dc.AIM_US, hold=.5, fixed_hold=False)
+        device = Mock(x=5., y=5.)
+        timer = AimLoop(args, cal, device, Mock(), None, 950, io.StringIO(), clock=lambda: 104000)
+        self.observe_ball(f, "A", 0, 0)
+        self.assertIsNone(timer.tick(f, True, False))
+        self.observe_ball(f, "B", 3000, 0)
+        p, _ = timer.tick(f, True, True)
+        np.testing.assert_array_equal(p, f.ekf.x[:3])
+        device.move.assert_called_once()
+        self.observe_ball(f, "B", 6000, 8)
+        self.assertGreater(f.aim_point(110000)[0], f.ekf.x[0])
+        self.observe_ball(f, "B", 9000, 0, area=0)
+        self.assertIsNone(f.aim_point(112000))
+        self.observe_ball(f, "A", 12000, 90)
+        self.observe_ball(f, "A", 22000, 120)
+        self.observe_ball(f, "B", 25000, 129)
+        self.assertGreater(f.ekf.x[3], 2500)
+        np.testing.assert_array_equal(f.aim_point(130000), f.ekf.x[:3])
+
+    def test_fast_aim_ticks_inside_batch_without_a_second_write(self):
+        f = dc.Fusion(self.S)
+        a, b = f.project(np.array([0., 0., 2000.]))
+        batch = []
+        for i, (cam, uv, area) in enumerate([("A", a, 220), ("B", b, 55), ("B", b, 55)]):
+            dt = i * 3000
+            fr = dc.parse_dual(line(i, 100000 + dt, [uv], 1, 100000, dt, 1000, area=area))
+            fr["log"] = {}
+            batch.append((cam, fr))
+        timing = TimingScore(period=1500, delay_us=850, work_us=600)
+        with patch("replay_dual.batches", return_value=[(107000, batch)]):
+            replay("", self.S, score=AimScore(450, timing=timing), fast_aim=True)
+        self.assertEqual([c[0] for c in timing.commands[1]], [107000 + 2 * 450 + 600 + 850])
+
     def test_ball_area_at_corrected_depth(self):
         f = dc.Fusion(self.S)
         f.ekf.reset(0, [0, 0, 2300])
@@ -137,6 +227,72 @@ class DualTests(unittest.TestCase):
             self.assertTrue(f.row["used"])
             self.assertEqual(f.ball_size_ok, offset == 0)
 
+    def test_direct_mirror_inverse_matches_ray_tracing(self):
+        for roll in (-.04, 0., .01):
+            g = galvo.Galvo(roll=roll)
+            direct, old = MirrorAim(g), FastAim(g)
+            self.assertIsNone(direct.fallback)
+            for a in np.linspace(-.21, .21, 7):
+                for b in np.linspace(-.18, .18, 5):
+                    origin, direction = g.beam(a, b)
+                    for distance in (300, 2300, 5900):
+                        p = origin + distance * direction
+                        angles = direct.angles_for(p)
+                        np.testing.assert_allclose(angles, (a, b), atol=1e-12, rtol=0)
+                        np.testing.assert_allclose(angles, old.angles_for(p), atol=1e-9, rtol=0)
+            self.assertTrue(np.isnan(direct.angles_for(g.m2 - 500 * g.a1)).all())
+        g = galvo.Galvo(laser_shift=(.8, 0))
+        p = np.array([300., -120., 1500.])
+        np.testing.assert_allclose(MirrorAim(g).angles_for(p), g.angles_for(p), atol=1e-10)
+
+    def test_cadence_learns_only_recent_write_intervals(self):
+        c = dc.AimCadence(1000.)
+        for t in range(0, 90000, 2700):
+            c.written(t)
+        self.assertAlmostEqual(c.interval, 2700, delta=1)
+        c.written(c.last + 5500)
+        self.assertLessEqual(c.interval, 2900)  # clip the sample at 3.5 ms
+        for _ in range(30):
+            c.written(c.last + 1000)
+        self.assertAlmostEqual(c.interval, 1000, delta=1)
+        c.written(c.last + 3000)
+        c.written(c.last + 20000)
+        self.assertEqual(c.interval, 1000.)
+
+    def test_adaptive_hold_uses_completions_and_expires_at_predicted_time(self):
+        f = dc.Fusion(self.S)
+        f.ekf.reset(100000, [0, 0, 2100], sp=1, velocity=[4800, 0, 0])
+        f.mode, f.ekf.n, f.n_A, f.ball_size_ok = dc.TRACK, 5, 2, True
+        f.t_a_used = f.t_b_used = f.t_meas = 100000
+        cal = galvo.Calibration.from_dict(json.loads((CAL / "galvo.json").read_text()))
+        for fixed in (True, False):
+            args = SimpleNamespace(range="0,10", max_step=0, no_aim=False,
+                                   no_predict=False, aim_us=1000., hold=.5, fixed_hold=fixed)
+            device = Mock(x=5., y=5.)
+            now = 104000
+            def move(x, y):
+                nonlocal now
+                now += 200 if device.move.call_count == 1 else 600
+            device.move.side_effect = move
+            timer = AimLoop(args, cal, device, Mock(), None, 900, io.StringIO(), clock=lambda: now)
+            timer.tick(f, True, True)
+            now = 106000
+            timer.tick(f, True, True)
+            # 2400 us between completions, although the starts were 2000 us apart.
+            self.assertEqual(timer.cadence.interval, 1000 if fixed else 1350)
+            self.assertEqual(timer.due, 107000)
+            now = 107000
+            hold = 500 if fixed else 675
+            expected = f.ekf.at(now + timer.work_us + 900 + hold)[0]
+            p, _ = timer.tick(f, False, False)
+            np.testing.assert_allclose(p, expected)
+            # Only the fixed hold still fits inside the freshness window.
+            now = 125000 - timer.work_us - 900 - 550
+            self.assertEqual(timer.tick(f, True, True) is not None, fixed)
+            timer.stop()
+            self.assertEqual(timer.cadence.interval, 1000.)
+            self.assertIsNone(timer.cadence.last)
+
     def test_timer_predicts_between_frames_and_expires(self):
         f = dc.Fusion(self.S)
         f.ekf.reset(100000, [0, 0, 2100], sp=1, velocity=[4800, 0, 0])
@@ -144,20 +300,20 @@ class DualTests(unittest.TestCase):
         f.t_a_used = f.t_b_used = f.t_meas = 100000
         cal = galvo.Calibration.from_dict(json.loads((CAL / "galvo.json").read_text()))
         args = SimpleNamespace(range="0,10.0", max_step=0, no_aim=False,
-                               no_predict=False, aim_us=dc.AIM_US, hold=.5)
+                               no_predict=False, aim_us=dc.AIM_US, hold=.5, fixed_hold=False)
         device, laser, moves = Mock(x=5., y=5.), Mock(), io.StringIO()
         now = 104000
         timer = AimLoop(args, cal, device, laser, None, 950, moves, clock=lambda: now)
         first, _ = timer.tick(f, True, True)
-        self.assertAlmostEqual(timer.timeout(), .0015)
+        self.assertAlmostEqual(timer.timeout(), dc.AIM_US / 1e6)
         self.assertIsNone(timer.tick(f, True, True))  # no extra write
         stream = SimpleNamespace(fd=4, sfd=-1, sock=Mock(), clock=f.clock)
         stream.batches = lambda timer: DualStream.batches(stream, timer)
         with patch("follow3d_dual.select.select", return_value=([], [], [])) as wait:
             cam, fr, _, end = next(DualStream.tracking_events(stream, timer))
             self.assertEqual((cam, fr, end), (None, None, True))
-            self.assertAlmostEqual(wait.call_args[0][-1], .0015)
-        now += 1500
+            self.assertAlmostEqual(wait.call_args[0][-1], dc.AIM_US / 1e6)
+        now += dc.AIM_US
         second, _ = timer.tick(f, False, False)
         self.assertGreater(second[0], first[0])
         self.assertEqual(f.ekf.t, 100000)

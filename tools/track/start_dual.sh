@@ -8,6 +8,7 @@
 # cleaned up again when this script ends. Builds acam on the Pi 4B (fastcam.sh builds fastcam on the
 # Pi 3B) when a source is newer. The code must be up to date in ~/llts on both Pis.
 # usage: tools/track/start_dual.sh [follow3d_dual.py options] [-- acam options]
+# Add --fast-aim for experimental pointing on the first close stereo ball match.
 # Terminal (since 2026-12-17): only what matters (calibration, TRACKING, one line per ball tracked with its
 # speed, guardrails that acted, warnings) plus one status line that rewrites itself; everything else is in
 # ~/runs/follow3d_dual_<time>_console.log on the Pi 4B. --verbose gives the old full console.
