@@ -94,18 +94,82 @@ LIMITS = dict(
 )
 
 
+def _rot_many(axis, n, a):
+    """rodrigues(axis, a) @ n for an array of angles a (galvo.rodrigues, one row per angle)."""
+    axis = axis / np.linalg.norm(axis)
+    K = np.array([[0, -axis[2], axis[1]], [axis[2], 0, -axis[0]], [-axis[1], axis[0], 0]])
+    a = np.asarray(a, float)[:, None]
+    return n + np.sin(a) * (K @ n) + (1 - np.cos(a)) * (K @ K @ n)
+
+
+def _hit_many(o, d, p, n):
+    """galvo.hit_plane with one ray (o, d) and one plane normal n per row."""
+    return o + d * (((p - o) * n).sum(-1) / (d * n).sum(-1))[:, None]
+
+
+def _reflect_many(d, n):
+    return d - 2 * (d * n).sum(-1)[:, None] * n
+
+
+def beams(cal, V, Sd):
+    """cal.beam(*v, s) for every row of V (Nx2 DAC codes) and Sd (Nx2 approach signs), at once:
+    (origins Nx3, directions Nx3). Same model as galvo.Calibration.beam / Galvo.beam."""
+    V, Sd = np.asarray(V, float).reshape(-1, 2), np.asarray(Sd, float).reshape(-1, 2)
+    t = [cal.gain[k] * (V[:, cal.chan[k]] - cal.offset[k]) + cal.hyst[k] * Sd[:, cal.chan[k]] for k in (0, 1)]
+    g = cal.g
+    n1 = _rot_many(g.a1, g.n1, t[0])
+    n2 = _rot_many(g.a2, g.n2, t[1])
+    lo, ld = np.broadcast_to(g.lo, n1.shape), np.broadcast_to(g.ld, n1.shape)
+    p1 = _hit_many(lo, ld, g.m1, n1)
+    d1 = _reflect_many(ld, n1)
+    p2 = _hit_many(p1, d1, g.m2, n2)
+    return p2, _reflect_many(d1, n2)
+
+
 def beam_miss_mrad(cal, V, Sd, P):
     """Perpendicular distance of each point from its beam, in mrad seen from the galvo; also
     the 3 components (for the fit)."""
-    out, comp = [], []
-    for v, s, p in zip(V, Sd, P):
-        o, d = [np.ravel(x) for x in cal.beam(*v, s)]
-        d = d / np.linalg.norm(d)
-        w = p - o
-        perp = (w - (w @ d) * d) / np.linalg.norm(w) * 1e3
-        comp.append(perp)
-        out.append(np.linalg.norm(perp))
-    return np.array(out), np.array(comp)
+    o, d = beams(cal, V, Sd)
+    d = d / np.linalg.norm(d, axis=1, keepdims=True)
+    w = np.asarray(P, float).reshape(-1, 3) - o
+    comp = (w - (w * d).sum(-1)[:, None] * d) / np.linalg.norm(w, axis=1, keepdims=True) * 1e3
+    return np.linalg.norm(comp, axis=1), comp
+
+
+class _Spots:
+    """The spots' undistorted normalised image points, computed once: the fit only turns camera B
+    (the intrinsics don't change), so Stereo.epipolar_px / triangulate need not undistort the same
+    pixels again for every residual. Same formulas as stereo.Stereo."""
+
+    def __init__(self, S, UV):
+        xa, ya = stereo.undistort(UV[:, 0], UV[:, 1], S.KA, S.dA)
+        xb, yb = stereo.undistort(UV[:, 2], UV[:, 3], S.KB, S.dB)
+        self.a = np.stack([xa, ya, np.ones_like(xa)], -1)
+        self.b = np.stack([xb, yb, np.ones_like(xb)], -1)
+        self.dA = self.a / np.linalg.norm(self.a, axis=-1, keepdims=True)
+
+    def sub(self, keep):
+        s = _Spots.__new__(_Spots)
+        s.a, s.b, s.dA = self.a[keep], self.b[keep], self.dA[keep]
+        return s
+
+    def epipolar_px(self, S):
+        line = self.a @ S.E
+        return (line * self.b).sum(-1) / np.hypot(line[..., 0], line[..., 1]) * S.KB[1, 1]
+
+    def triangulate(self, S):
+        dA = self.dA
+        dB = self.b @ S.R.T
+        dB = dB / np.linalg.norm(dB, axis=-1, keepdims=True)
+        w = -S.t
+        b = (dA * dB).sum(-1)
+        d, e = dA @ w, dB @ w
+        den = 1 - b * b
+        s = (b * e - d) / den
+        u = (e - b * d) / den
+        p1 = s[..., None] * dA
+        p2 = S.t + u[..., None] * dB
+        return (p1 + p2) / 2, np.linalg.norm(p1 - p2, axis=-1)
 
 
 def _mk(S0, pitch, yaw, roll):
@@ -123,9 +187,11 @@ def _cal(cal0, off, gain=None):
     return c
 
 
-def _fit(S0, cal0, V, Sd, UV, yaw, fit_gain, keep):
-    """Least squares over pitch, roll, offsets (+ gains) with yaw fixed. Returns (S, cal, x)."""
-    V, Sd, UV = V[keep], Sd[keep], UV[keep]
+def _fit(S0, cal0, V, Sd, UV, yaw, fit_gain, keep, pts=None):
+    """Least squares over pitch, roll, offsets (+ gains) with yaw fixed. Returns (S, cal).
+    pts: _Spots of all of UV (else made here)."""
+    pts = (pts or _Spots(S0, UV)).sub(keep)
+    V, Sd = V[keep], Sd[keep]
 
     def unpack(p):
         S = _mk(S0, p[0], yaw, p[1])
@@ -134,8 +200,8 @@ def _fit(S0, cal0, V, Sd, UV, yaw, fit_gain, keep):
 
     def res(p):
         S, cal = unpack(p)
-        e = S.epipolar_px(*UV.T) / SIG_EPI_PX
-        P, _ = S.triangulate(*UV.T)
+        e = pts.epipolar_px(S) / SIG_EPI_PX
+        P, _ = pts.triangulate(S)
         _, comp = beam_miss_mrad(cal, V, Sd, P)
         return np.r_[e, comp.ravel() / SIG_BEAM_MRAD]
 
@@ -194,16 +260,17 @@ def recalibrate(V, Sd, UV, S0, cal0, wall_mm=None, fit_gain=True, hold_every=4, 
     hold[hold_every // 2::hold_every] = True if hold_every else False
     train = ~hold
 
-    e0 = S0.epipolar_px(*UV.T)
-    P0, _ = S0.triangulate(*UV.T)
+    pts = _Spots(S0, UV)
+    e0 = pts.epipolar_px(S0)
+    P0, _ = pts.triangulate(S0)
     m0, _ = beam_miss_mrad(cal0, V, Sd, P0)
     rows.append(f"recal: {n} codes; stored calibration: epipolar median {np.median(np.abs(e0)):.2f} px "
                 f"(signed {np.median(e0):+.2f}), beam miss median {np.median(m0):.2f} mrad")
 
     def solve(yaw, keep):
-        S, cal = _fit(S0, cal0, V, Sd, UV, yaw, fit_gain, keep & train)
-        e = S.epipolar_px(*UV.T)
-        P, _ = S.triangulate(*UV.T)
+        S, cal = _fit(S0, cal0, V, Sd, UV, yaw, fit_gain, keep & train, pts)
+        e = pts.epipolar_px(S)
+        P, _ = pts.triangulate(S)
         m, _ = beam_miss_mrad(cal, V, Sd, P)
         return S, cal, e, P, m
 

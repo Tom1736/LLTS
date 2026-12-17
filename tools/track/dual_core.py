@@ -968,6 +968,7 @@ class Fusion:
         self.last_a_t, self.last_a_fast = ts_a, fast
         if fr["tr"] > 0:
             self.last_a_r = fr["tr"]
+        defer_size_check = False
         if self.mode == TRACK and self.ekf.n and self.n_A == 0:
             # first camera A frame since the start: the depth came from frames up to confirm_us
             # apart (or from a camera A blob that wasn't the object), and the projection is too
@@ -978,7 +979,7 @@ class Fusion:
             if st is not None and cands:
                 zb = self._hB(st[0][:3])[0]
                 best = None
-                for (u, v) in cands:
+                for u, v in cands:
                     # A background blob on the same row can triangulate at
                     # a very different depth. Keep a moving start on its path.
                     if self.cand_vel != (0., 0.) and self.cand is not None:
@@ -992,6 +993,12 @@ class Fusion:
                                 math.dist((u, v), self._candidate_at(t)) > 10):
                             continue
                     P, gap = self.triangulate(self.zA(u, v), zb)
+                    # A nearer distractor can have a smaller ray gap than
+                    # the ball. Don't commit the first depth if that would
+                    # make B's blob tiny. Allow partial blobs here, then
+                    # apply the usual 20 mm minimum before aiming.
+                    if self._b_diameter(self.b_area, P[2]) < 15:
+                        continue
                     if t < self.t_a_start and abs(P[2] - st[0][2]) > .15 * st[0][2]:
                         continue
                     k = max(1.0, P[2] / 1000.0)
@@ -1009,6 +1016,11 @@ class Fusion:
                         ok = self.ekf.reanchor(t, P, sp=5.0 * k, sz=30.0 * k * k, sv=self.reanchor_sv)
                     if ok:
                         self.n_A = 1
+                        # For a loose ray match or a depth jump large
+                        # enough to discard velocity, wait for another
+                        # gated A measurement before allowing aim.
+                        z = st[0][2]
+                        defer_size_check = gap > 6 * k or not .5 * z <= P[2] <= 2 * z
                         self.t_a_used = t
                         self.t_meas = max(self.t_meas or t, t)
                         self.stats["a_used"] += 1
@@ -1066,7 +1078,7 @@ class Fusion:
                 j = int(np.argmin(dd))
                 if dd[j] <= max(12.0, 2 * max(fr["tr"], 8.0)):
                     ref = cands[j]
-            if self.row.get("used") and not self.ball_size_ok and self.t_b_used is not None:
+            if self.row.get("used") and not defer_size_check and not self.ball_size_ok and self.t_b_used is not None:
                 area = fr["cands"][cands.index(ref)][2]
                 self.ball_size_ok = abs(t - self.t_b_used) <= self.a_age and self._ball_size(area, self.b_area)
             if ref is not None:
@@ -1075,6 +1087,9 @@ class Fusion:
             # camera B silent (stopped, or its lines lost): camera A alone doesn't hold the depth
             self._to_acquire(out, f"lost: no camera B measurement for {self.b_lost / 1000:.0f} ms")
         return out
+
+    def _b_diameter(self, area, z):
+        return 4 * math.sqrt(max(0, area) / math.pi) * z / self.KB_[1, 1]
 
     def _ball_size(self, area_a, area_b):
         """Rough equivalent diameters in mm at the corrected stereo depth.
@@ -1085,7 +1100,7 @@ class Fusion:
         if area_a <= 0 or area_b <= 0:
             return False
         da = 2 * math.sqrt(area_a / math.pi) * z / self.KA_[1, 1]
-        db = 4 * math.sqrt(area_b / math.pi) * z / self.KB_[1, 1]
+        db = self._b_diameter(area_b, z)
         return 15 <= da <= 75 and 20 <= db <= 65
 
     def ready(self, sd_lat=10.0, sd_depth=25.0):

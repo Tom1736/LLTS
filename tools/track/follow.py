@@ -55,7 +55,7 @@ def _exit(signum, frame):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--duration", type=float, default=0, help="seconds after the background is learned (0 = Ctrl-C)")
-    ap.add_argument("--range", default="0.5,9.5", help="DAC limits, V")
+    ap.add_argument("--range", default="0,10.0", help="DAC limits, V (default: the DAC's whole 0-10 V range)")
     ap.add_argument("--alpha", type=float, default=0.3, help="offset filter per frame with the spot visible")
     ap.add_argument("--max-step", type=float, default=1.0, help="largest DAC change per frame, V")
     ap.add_argument("--G", default=",".join(str(v / 2) for v in G_FULL), help="px/V in 640x400 px")

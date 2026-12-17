@@ -57,7 +57,9 @@ import socket
 import subprocess
 import sys
 import time
+import traceback
 
+T_PROGRAM = time.monotonic()          # start-up timing (the imports below take ~0.3 s on the Pi 4B)
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.join(HERE, "..", "..")
 sys.path.insert(0, HERE)
@@ -66,8 +68,9 @@ sys.path.insert(0, os.path.join(HERE, "..", "stereo"))
 import numpy as np  # noqa: E402
 import jump_guard  # noqa: E402
 import dual_core as dc  # noqa: E402
+from console import Console, NullConsole  # noqa: E402
 from follow3d_crop import (ZERO_FRAMES, ZERO_SETTLE_US, ZERO_TIMEOUT_S, AsyncWriter, Commander, FastAim,  # noqa: E402
-                           TrackGalvo, delay_test, full, relearn_background, zero_galvo)
+                           TrackGalvo, delay_test, full, zero_galvo)
 from galvo_move import read_pos  # noqa: E402
 from uart_check import open_port  # noqa: E402
 import galvo as gmodel  # noqa: E402
@@ -76,6 +79,11 @@ import recal  # noqa: E402
 import stereo  # noqa: E402
 
 COAST_US = 30_000
+# touched when a start-up recal's warm-up and scan are done: its age says how long the galvo rested
+WARM_FILE = os.path.expanduser("~/.llts_galvo_warm")
+CON = NullConsole()                   # the terminal (console.py); main() sets it up
+# camera A (acam) lines worth a line on the terminal: its own guardrails and a lost sync pulse
+ACAM_NOTICES = (("written again", "acam-rewrite"), ("the light changed", "acam-light"), ("stream hung", "acam-hung"))
 DEFAULT_LEAD_MS = 2.5
 LASER_GPIO = 26              # laser switch: high = on (docs/hardware-setup.md, tools/dac/laser_blink.py)
 NO_FRAME = {"ts": 0, "sst": 1, "su": -1.0, "sv": -1.0}
@@ -152,6 +160,7 @@ class DualStream:
         self.last = {"A": None, "B": None}
         self.last_spot = {"A": None, "B": None}       # newest frame of each camera that saw the laser spot
         self.last_stats = {"A": "", "B": ""}
+        self.tracking = False        # set once tracking runs (for the sync pulse notices)
 
     def mapped(self, fr):
         """A camera B (remote) frame with ts on this Pi's clock, or None (no reference edge yet)."""
@@ -242,6 +251,7 @@ class DualStream:
                         self.last_stats["A"] = line.rstrip()
                     else:
                         print("A " + line.rstrip(), file=sys.stderr)
+                        self.note_acam(line.rstrip())
                     continue
                 fr = dc.parse_dual(line)
                 if fr is None:
@@ -253,6 +263,15 @@ class DualStream:
                 batch.append(("A", fr))
             batch.extend(("B", fr) for fr in got_b)
             yield batch, now
+
+    def note_acam(self, line):
+        """acam's guardrails acting, and the sync pulse lost / back once tracking runs: on the terminal."""
+        for pat, key in ACAM_NOTICES:
+            if pat in line:
+                CON.notice(key, "camera A: " + line.lstrip("# "))
+                return
+        if line.startswith("# reference pulse:") and self.tracking:
+            CON.say("camera A: " + line.lstrip("# ") + ("" if line.endswith("seen") else " (no sync: camera B frames can't be timed)"))
 
     def events(self):
         """Startup adapters use camera A first, as before."""
@@ -328,7 +347,7 @@ def warm_galvo(view, galvo, seconds, lo, hi):
     return k
 
 
-def scan_spots(stream, galvo, codes, lo, hi, band_cmd, band_h=160, frames=ZERO_FRAMES):
+def scan_spots(stream, galvo, codes, lo, hi, band_cmd, band_h=160, frames=ZERO_FRAMES, settle_us=ZERO_SETTLE_US):
     """Step the galvo over codes (each approached from 0.5 V below on both channels) and take the
     laser spot in both cameras. The galvo stands still while a code is measured, so the two
     cameras' spot frames are taken independently (no frame pairing: fastcam's frames arrive some
@@ -353,7 +372,7 @@ def scan_spots(stream, galvo, codes, lo, hi, band_cmd, band_h=160, frames=ZERO_F
         vx, vy = min(max(vx, lo), hi), min(max(vy, lo), hi)
         galvo.move(max(vx - 0.5, 0.0), max(vy - 0.5, 0.0))
         galvo.move(vx, vy)
-        t_ready = time.monotonic_ns() // 1000 + ZERO_SETTLE_US
+        t_ready = time.monotonic_ns() // 1000 + settle_us
         t_end = time.monotonic() + ZERO_TIMEOUT_S
         a, b = [], []                                 # fastcam (calibration camera A), acam (calibration B)
         t_band, last_b = None, None
@@ -381,16 +400,25 @@ def scan_spots(stream, galvo, codes, lo, hi, band_cmd, band_h=160, frames=ZERO_F
     return V, np.ones_like(V), np.array(UV, float).reshape(-1, 4), rows
 
 
-def startup_recal(stream, galvo, laser, to, S, cal, a, lo, hi, cdir):
+def say_recal(m):
+    CON.say(f"calibration OK: beam miss {m['fit_med_mrad']:.1f} mrad (held-out {m['hold_med_mrad']:.1f}, max "
+            f"{m['hold_max_mrad']:.1f}), {m['used']} spots at {m['z_med_mm'] / 1000:.1f} m")
+
+
+def startup_recal(stream, galvo, laser, to, S, cal, a, lo, hi, cdir, bg=None):
     """Start-of-run recalibration (tools/stereo/recal.py). Returns (S, cal) to use, or, when it
     fails, a string with the reason: the caller stops then (no fallback to an older recal or to
     --calib as stored, since 2026-12-16). Saves an accepted one to ~/runs/recal_<time>/, and the
-    spots and report of a rejected one too."""
+    spots and report of a rejected one too. bg: a function called once the scan is done and the
+    cameras are back from it, before the fit (the background re-learn runs while the fit computes)."""
     codes = recal.grid_codes(a.recal_grid, a.recal_span) * max(1, a.recal_passes)
     glo, ghi = max(5.0 - a.recal_span, lo), min(5.0 + a.recal_span, hi)
-    print(f"recal: galvo warm-up {a.recal_warmup:g} s, then a laser grid of {a.recal_grid}x{a.recal_grid} codes at "
+    rest = getattr(a, "galvo_rest_s", math.inf)
+    rest = "no earlier one" if not math.isfinite(rest) else f"{rest:.0f} s ago" if rest < 600 else f"{rest / 60:.0f} min ago"
+    print(f"recal: galvo warm-up {a.recal_warmup:g} s (last start-up scan {rest}), then a laser grid of {a.recal_grid}x{a.recal_grid} codes at "
           f"5 +- {a.recal_span} V (+ the centre twice){f', {a.recal_passes} passes' if a.recal_passes > 1 else ''}; "
           f"laser on, keep the object out of the beam", file=sys.stderr, flush=True)
+    CON.say(f"calibrating: laser grid {a.recal_grid}x{a.recal_grid} at 5 +- {a.recal_span:g} V, keep out of the beam")
     for _ in range(3):
         to["A"]("spot 1")
     laser.set(True)
@@ -400,21 +428,32 @@ def startup_recal(stream, galvo, laser, to, S, cal, a, lo, hi, cdir):
             n = warm_galvo(ZeroView(stream), galvo, a.recal_warmup, glo, ghi)
             print(f"recal: warm-up {n} moves in {time.monotonic() - t0:.1f} s", file=sys.stderr, flush=True)
         t0 = time.monotonic()
-        V, Sd, UV, rows = scan_spots(stream, galvo, codes, lo, hi, to["B"])
+        V, Sd, UV, rows = scan_spots(stream, galvo, codes, lo, hi, to["B"], settle_us=int(a.recal_settle_ms * 1000))
+        t_scan = time.monotonic() - t0
+        if a.recal_warmup >= a.recal_warmup_short:     # the galvo is warm now (for the next start's warm-up)
+            try:
+                with open(WARM_FILE, "w") as f:
+                    f.write(f"{datetime.datetime.now():%Y-%m-%d %H:%M:%S} start-up recal: warm-up {a.recal_warmup:g} s "
+                            "and scan done\n")
+            except OSError:
+                pass
     finally:
         to["B"]("band auto")
         laser.set(False)
         for _ in range(3):
             to["A"]("spot 0")
+    if bg is not None:
+        bg()
     for r in rows:
         print(r, file=sys.stderr)
     if V is None:
         return rows[-1] if rows else "scan failed"
     else:
+        t1 = time.monotonic()
         res = recal.recalibrate(V, Sd, UV, S, cal, wall_mm=a.wall_mm, limits=dict(max_turn_deg=a.recal_max_turn))
         for r in res["rows"]:
             print(r, file=sys.stderr)
-        print(f"recal: scan {time.monotonic() - t0:.1f} s", file=sys.stderr, flush=True)
+        print(f"recal: scan {t_scan:.1f} s, fit {time.monotonic() - t1:.1f} s", file=sys.stderr, flush=True)
         out = os.path.expanduser(f"~/runs/recal_{datetime.datetime.now():%Y%m%d_%H%M%S}")
         try:
             os.makedirs(out, exist_ok=True)
@@ -429,10 +468,13 @@ def startup_recal(stream, galvo, laser, to, S, cal, a, lo, hi, cdir):
                 json.dump(dict(res["cal"].to_dict(), source=a.calib, note="start-of-run recal (follow3d_dual.py)",
                                metrics=res["metrics"]), open(os.path.join(out, "galvo.json"), "w"), indent=2)
                 print(f"recal accepted, saved {out}", file=sys.stderr, flush=True)
+                say_recal(res["metrics"])
                 return res["S"], res["cal"]
         except OSError as e:
             print(f"recal: could not save to {out}: {e}", file=sys.stderr)
             if res["ok"]:
+                CON.say(f"WARNING: calibration not saved ({e})")
+                say_recal(res["metrics"])
                 return res["S"], res["cal"]
         return next((r for r in res["rows"] if "REJECTED" in r), res["rows"][-1] if res["rows"] else "rejected")
 
@@ -441,11 +483,38 @@ def clock_us():
     return time.monotonic_ns() // 1000
 
 
+def send_bg(hosts, port):
+    """The first half of follow3d_crop.relearn_background: tell both cameras (-C port) to learn the
+    background again. Returns the time it was sent (us), for wait_bg."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    t_sent = clock_us()
+    for h in hosts:
+        for _ in range(3):                                # UDP: send a few times, a repeat just restarts it
+            s.sendto(b"bg", (h, port))
+    s.close()
+    return t_sent
+
+
+def wait_bg(stream, t_sent, wait_s=0.6):
+    """The second half: wait until paired frames come from after the re-learn (as relearn_background).
+    The time between send_bg and this call counts: the start-up recal fits meanwhile."""
+    t_ready = t_sent + int((wait_s + 0.3) * 1e6)          # 1 s of background frames + margin
+    t_end = time.monotonic() + wait_s + 8.0
+    for o, p, now in stream.pairs():
+        if o is not None and o["ts"] > t_ready and p["ts"] > 0:
+            return f"background learned again in both cameras ({(now - t_sent) / 1e6:.1f} s)"
+        if time.monotonic() > t_end:
+            return "background: no paired frames after the re-learn (is acam running with -C?)"
+    return "background: camera stream ended"
+
+
 class AimLoop:
     """One owner of the DAC. Camera batches and timer wakes share the same
     predictor, freshness checks, jump guard and write rate limit."""
-    def __init__(self, args, cal, galvo, laser, guard, delay, moves, clock=clock_us):
+    def __init__(self, args, cal, galvo, laser, guard, delay, moves, clock=clock_us, con=None):
         self.args, self.cal, self.galvo = args, cal, galvo
+        self.con = con or NullConsole()
+        self.n_clamped = self.n_stepped = self.n_stalled = self.n_unsolved = 0   # guardrails that acted
         self.laser, self.guard, self.delay = laser, guard, delay
         self.moves, self.clock = moves, clock
         self.lo, self.hi = map(float, args.range.split(","))
@@ -484,23 +553,39 @@ class AimLoop:
             return None
         angles = self.aim.angles_for(p, guess=self.angles)
         if not all(map(math.isfinite, angles)):
+            self.n_unsolved += 1
+            self.con.notice("unsolved", f"aim: no mirror angles for the point {p[0]:.0f} {p[1]:.0f} {p[2]:.0f} mm, laser not moved")
             self.stop()
             return None
         volts, side = dc.tracking_codes(self.cal, angles, (g.x, g.y), self.side)
         tx, ty = (min(max(v, self.lo), self.hi) for v in volts)
+        if (tx, ty) != tuple(volts):
+            self.n_clamped += 1
+            self.con.notice("clamp", f"aim outside the galvo's range ({volts[0]:.2f} {volts[1]:.2f} V, limits "
+                                     f"{self.lo:g}..{self.hi:g}): held at the edge")
         if self.guard is not None:
             ne = self.guard.n_engaged
             tx, ty = self.guard(tx, ty, g.x, g.y, self.clock())
             if self.guard.n_engaged != ne:
                 print("jump guard engaged", file=sys.stderr, flush=True)
+                self.con.notice("jump", f"jump guard: the aim jumps back and forth, galvo slowed to "
+                                        f"{self.guard.slew_v_us * 1e6:.0f} V/s", every=0)
         step = max(abs(tx - g.x), abs(ty - g.y))
         if a.max_step > 0 and step > a.max_step:
             k = a.max_step / step
             tx, ty = g.x + (tx - g.x) * k, g.y + (ty - g.y) * k
+            self.n_stepped += 1
+            self.con.notice("maxstep", f"--max-step: a {step:.2f} V move cut to {a.max_step:g} V")
         # A scheduler stall during the solve must not send an expired aim.
         now = self.clock()
-        if (not math.isfinite(tx + ty) or now - start >= a.aim_us
-                or now + self.delay + a.hold * a.aim_us > min(F.t_a_used, F.t_b_used) + F.a_age):
+        if not math.isfinite(tx + ty) or now - start >= a.aim_us:
+            if math.isfinite(tx + ty):
+                self.n_stalled += 1
+                self.con.notice("stall", f"aim dropped: the solve took {(now - start) / 1000:.1f} ms "
+                                         f"(> the {a.aim_us / 1000:.1f} ms aim period; the Pi stalled)")
+            self.stop()
+            return None
+        if now + self.delay + a.hold * a.aim_us > min(F.t_a_used, F.t_b_used) + F.a_age:
             self.stop()
             return None
         self.armed = not a.no_predict
@@ -524,6 +609,52 @@ class AimLoop:
         return result
 
 
+class TrackReport:
+    """One terminal line per continuous track: the ball's speed while it was tracked. A track runs from
+    CONFIRM -> TRACK until the tracker leaves TRACK; only its settled part counts (Fusion.ready(), the
+    state the galvo aims with), from the filter's state at each measurement it used. Tracks whose
+    settled part is shorter than min_ms aren't reported (most of those are not a ball)."""
+
+    def __init__(self, min_ms=150.0):
+        self.min_us = min_ms * 1000
+        self.on = False
+        self.n_tracks = self.n_reported = 0
+        self.longest_s = 0.0
+        self.fastest = 0.0
+
+    def update(self, F, now):
+        """After every frame. Returns the line for a track that just ended, else None."""
+        if F.mode == dc.TRACK:
+            if not self.on:
+                self.on, self.samples, self.bounces = True, [], 0
+                self.n_tracks += 1
+            row = F.row
+            if "bounce" in (row.get("event") or ""):
+                self.bounces += 1
+            if row.get("used") and F.ekf.n and F.ready():
+                x = F.ekf.x
+                self.samples.append((now, float(np.linalg.norm(x[:3])), float(np.linalg.norm(x[3:6]))))
+            return None
+        return self.end() if self.on else None
+
+    def end(self):
+        if not self.on:
+            return None
+        self.on = False
+        sm = self.samples
+        if len(sm) < 3 or sm[-1][0] - sm[0][0] < self.min_us:
+            return None
+        dur = (sm[-1][0] - sm[0][0]) / 1e6
+        v = sorted(s[2] / 1000 for s in sm)
+        med, top = v[len(v) // 2], v[min(len(v) - 1, int(0.95 * len(v)))]    # 95th percentile: no single noisy sample
+        self.n_reported += 1
+        self.longest_s = max(self.longest_s, dur)
+        self.fastest = max(self.fastest, top)
+        return (f"ball tracked {dur:.2f} s: speed {med:.1f} m/s (up to {top:.1f}), {sm[0][1] / 1000:.1f} -> "
+                f"{sm[-1][1] / 1000:.1f} m from camera A" + (f", {self.bounces} bounce{'s' * (self.bounces > 1)}"
+                                                              if self.bounces else ""))
+
+
 def acam_exposure(options):
     """Use shorter full frames for dual tracking only. Preserve explicit
     acam overrides and the standalone camera's original option defaults."""
@@ -542,7 +673,7 @@ def main():
     ap.add_argument("--a-max-fps", type=float, default=400, help="cap camera A's fast mode (acam -M; 0 = its "
                     "maximum, ~805 fps): this Pi's Python fusion keeps up with ~400 camera A lines a second")
     ap.add_argument("--aim-us", type=float, default=dc.AIM_US, help="prediction period in us, including between frames (default %(default)g)")
-    ap.add_argument("--range", default="0.5,9.5", help="DAC limits, V")
+    ap.add_argument("--range", default="0,10.0", help="DAC limits, V (default: the DAC's whole 0-10 V range)")
     ap.add_argument("--max-step", type=float, default=0, help="largest DAC change per command, V (0 = no limit)")
     jump_guard.add_args(ap)
     ap.add_argument("--depth", default="200,6000", help="accepted distance from camera A, mm")
@@ -578,10 +709,27 @@ def main():
     ap.add_argument("--no-zero", action="store_true", help="same as --startup none")
     ap.add_argument("--recal-grid", type=int, default=7, help="recal: codes per axis")
     ap.add_argument("--recal-span", type=float, default=3.0, help="recal: grid at 5 V +- this, V")
-    ap.add_argument("--recal-warmup", type=float, default=20.0,
-                    help="recal: s of galvo motion (the grid's outline) before the scan; the horizontal mirror "
-                         "wanders by up to +-20 px in its first ~13 s of motion (campaigns of 2026-12-15/16)")
+    ap.add_argument("--recal-warmup", type=float, default=None,
+                    help="recal: s of galvo motion (the grid's outline) before the scan. Until the galvo wiring was "
+                         "redone (2026-12-17 afternoon) the mirrors wandered by up to +-20 px in their first ~13 s of "
+                         "motion; since then the first scan without warm-up is within ~0.6 mrad of a warm galvo, after "
+                         "2 and after 11 min of rest alike. "
+                         "Default: --recal-warmup-short if the last start-up recal scanned less than "
+                         "--recal-rested-s ago, else --recal-warmup-long")
+    ap.add_argument("--recal-warmup-long", type=float, default=0.0,
+                    help="recal: warm-up after a rest, s (20 until the rewiring of 2026-12-17; cold grid passes after "
+                         "11 min of rest: first pass 0.44/0.37 px (~0.6 mrad) from the warm state, 0.17 px after 8 s)")
+    ap.add_argument("--recal-warmup-short", type=float, default=0.0,
+                    help="recal: warm-up right after another start, s (10 until the rewiring of 2026-12-17; after "
+                         "2 min of rest the first pass was 0.55/0.31 px from the warm state, the same as after 11 min)")
+    ap.add_argument("--recal-rested-s", type=float, default=180.0,
+                    help="recal: the short warm-up only if the last start-up recal's scan ended less than this long "
+                         "ago (~/.llts_galvo_warm), s")
     ap.add_argument("--recal-passes", type=int, default=1, help="recal: scan the grid this many times (all are fitted)")
+    ap.add_argument("--recal-settle-ms", type=float, default=15.0,
+                    help="recal: wait after each code before acam's spot frames count, ms (was 30 until 2026-12-17: "
+                         "frames from 5 ms on are within 0.1 px median, and 15 vs 30 ms scans agree to the noise of "
+                         "two scans in a row)")
     ap.add_argument("--recal-max-turn", type=float, default=2.0,
                     help="recal: reject if camera B's pitch or roll moved more than this against --calib, deg "
                          "(raise it after a camera was re-seated)")
@@ -606,6 +754,11 @@ def main():
                     help="acam -O: save the raw pixels it searches (and its background every 2 s) for snap_view.py; "
                          "without a file: next to the log")
     ap.add_argument("--snap-mbps", type=float, default=24.0, help="acam -o: snapshot rate cap, MB/s (the SD card writes ~28)")
+    ap.add_argument("--verbose", action="store_true",
+                    help="the old console: every message on the terminal, status as lines every 0.5 s (always "
+                         "all in the console log, <log>_console.log)")
+    ap.add_argument("--track-report-ms", type=float, default=150.0,
+                    help="terminal line with the ball's speed for tracks settled at least this long, ms")
     ap.add_argument("acam", nargs="*", help="options passed to this Pi's acam (after --)")
     a = ap.parse_args()
     if not math.isfinite(a.aim_us) or a.aim_us <= 0:
@@ -629,10 +782,19 @@ def main():
         signal.signal(s, _exit)
     if a.laser_always_on and a.laser_gpio < 0:
         ap.error("--laser-always-on needs the laser switch (--laser-gpio >= 0); use --laser-switched with --laser-gpio -1")
+    global CON
+    os.makedirs(os.path.dirname(os.path.abspath(a.log)), exist_ok=True)
+    CON = Console(os.path.splitext(a.log)[0] + "_console.log", verbose=a.verbose)
     cam_args = (["-k", str(a.k), "-C", str(a.ctrl_port)] + (["-M", str(a.a_max_fps)] if a.a_max_fps > 0 else [])
                 + (["-K"] if a.laser_always_on else []) + (["-O", a.snap, "-o", str(a.snap_mbps)] if a.snap else [])
                 + acam_exposure(a.acam) + a.acam)
     cam = subprocess.Popen([os.path.join(HERE, "acam")] + cam_args, stdout=subprocess.PIPE, bufsize=0)
+    try:                                              # since the last start-up recal's warm-up and scan
+        a.galvo_rest_s = time.time() - os.stat(WARM_FILE).st_mtime
+    except OSError:
+        a.galvo_rest_s = math.inf
+    if a.recal_warmup is None:
+        a.recal_warmup = a.recal_warmup_short if a.galvo_rest_s < a.recal_rested_s else a.recal_warmup_long
     if a.no_aim:
         class _Hold:
             def __init__(self):
@@ -645,14 +807,13 @@ def main():
         galvo = TrackGalvo()
     laser = Laser(a.laser_gpio, always=a.laser_always_on)    # off from here on (--no-aim: kept off), or on for good
     if a.laser_always_on:
-        print(f"laser ALWAYS ON (GPIO {a.laser_gpio}) until this program ends: keep faces out of the beam area",
-              file=sys.stderr, flush=True)
+        CON.say(f"laser ALWAYS ON (GPIO {a.laser_gpio}) until this program ends: keep faces out of the beam area")
     sfd = -1
     if a.serial:
         try:
             sfd = open_port(a.serial, a.baud)
         except OSError as e:
-            print(f"UART {a.serial}: {e}; camera B over UDP only", file=sys.stderr)
+            CON.say(f"WARNING: UART {a.serial}: {e}; camera B over UDP only")
     stream = DualStream(cam, a.peer, sfd, F.clock)
     cmd = Commander(a.ctrl_port, a.peer_host, sfd)                # .b: this Pi, .a: the Pi 3B
     to = {"A": cmd.b, "B": cmd.a}                                 # camera A = acam here, camera B = fastcam there
@@ -664,25 +825,41 @@ def main():
     log_file = open(a.log, "w")
     log = AsyncWriter(log_file.write)
     print(f"log: {a.log}" + (f", acam snapshots: {a.snap}" if a.snap else ""), file=sys.stderr)
+    CON.say(f"full log: {CON.path}")
     lines_file = open(a.lines, "w") if a.lines else None
     lines = AsyncWriter(lines_file.write) if lines_file else None
     log.write("cam,seq,ts,t_meas_us,mode,n,u,v,nis,used,X,Y,Z,vX,vY,vZ,aimX,aimY,aimZ,lead_ms,dac_x,dac_y,proc_us,lag_us,"
               "miss,grow,cmode,wx0,wy0,wx1,wy1,y0,h,event,pred_u,pred_v\n")
     t_start = t_print = None
+    phases = [("start", time.monotonic() - T_PROGRAM)]          # start-up timing: (phase, s)
+    t_phase = time.monotonic()
+
+    def phase_done(name):
+        nonlocal t_phase
+        now_ = time.monotonic()
+        phases.append((name, now_ - t_phase))
+        t_phase = now_
     try:
         to["B"]("sweep")
         to["A"]("acq")
         startup = "none" if (a.no_aim or a.no_zero) else a.startup
+        bg_hosts = ["127.0.0.1", a.peer_host]
+        t_bg = None
+
+        def bg_now():
+            nonlocal t_bg
+            CON.say("learning the background: keep the object out of view for ~1.5 s")
+            t_bg = send_bg(bg_hosts, a.ctrl_port)
         if startup == "recal":
-            res = startup_recal(stream, galvo, laser, to, S, cal, a, lo, hi, cdir)
+            res = startup_recal(stream, galvo, laser, to, S, cal, a, lo, hi, cdir, bg=None if a.no_bg else bg_now)
             if isinstance(res, str):
                 raise SystemExit(f"ERROR: start-up recalibration failed, stopping ({res.strip()}). "
                                  f"Start again, or use --startup none to run with {a.calib} as stored.")
             S, cal = res
             F.set_stereo(S)
+            phase_done("recal")
         elif startup == "zero":
-            print(f"galvo zero: 3x3 codes at 5 +- {a.zero_span} V; laser on, keep the object out of the beam",
-                  file=sys.stderr, flush=True)
+            CON.say(f"galvo zero: 3x3 codes at 5 +- {a.zero_span} V; laser on, keep the object out of the beam")
             for _ in range(3):
                 to["A"]("spot 1")
             laser.set(True)
@@ -701,10 +878,11 @@ def main():
                     json.dump(dict(cal.to_dict(), source=a.calib, note="offsets from the start-up zero of follow3d_dual.py"),
                               open(out, "w"), indent=2)
                     print(f"zero accepted, saved {out}", file=sys.stderr)
+                    CON.say("galvo zero OK")
                 except OSError as e:
-                    print(f"zero accepted (not saved: {e})", file=sys.stderr)
+                    CON.say(f"galvo zero OK (not saved: {e})")
             elif a.zero_required:
-                print("zero failed and --zero-required: stopping", file=sys.stderr)
+                CON.say("ERROR: galvo zero failed and --zero-required: stopping")
                 return
             else:
                 zs = sorted(glob.glob(os.path.expanduser("~/runs/galvo_zero_*.json")))
@@ -713,12 +891,18 @@ def main():
                     if z.get("source") != a.calib:
                         raise ValueError(f"made with {z.get('source')}")
                     cal.offset = np.array(z["offset_V"], float)
-                    print(f"zero FAILED: aiming with the last good zero, {zs[-1]}", file=sys.stderr)
+                    CON.say(f"WARNING: galvo zero FAILED: aiming with the last good zero, {zs[-1]}")
                 except (IndexError, OSError, KeyError, ValueError) as e:
-                    print(f"zero FAILED: aiming with the calibration's offsets (no last zero: {e})", file=sys.stderr)
+                    CON.say(f"WARNING: galvo zero FAILED: aiming with the calibration's offsets (no last zero: {e})")
+            phase_done("zero")
         if not a.no_bg:
-            print("new background in both cameras: keep the object out of view for ~1.5 s", file=sys.stderr, flush=True)
-            print(relearn_background(stream, ["127.0.0.1", a.peer_host], a.ctrl_port), file=sys.stderr, flush=True)
+            if t_bg is None:                                     # (the recal sends it before its fit)
+                bg_now()
+            r = wait_bg(stream, t_bg)
+            print(r, file=sys.stderr)
+            if not r.startswith("background learned"):
+                CON.say("WARNING: " + r)
+            phase_done("background")
         if not a.no_aim and not a.no_delay_test and a.lead_ms is None:
             print("delay test: laser on, the galvo steps around the middle", file=sys.stderr, flush=True)
             laser.set(True)
@@ -731,8 +915,13 @@ def main():
             if Dm is not None:
                 D = Dm
             else:
-                print(f"delay test failed: D = {D / 1000:.2f} ms", file=sys.stderr)
+                CON.say(f"WARNING: delay test failed, using D = {D / 1000:.2f} ms")
+            phase_done("delay test")
         print(f"lead: D {D / 1000:.2f} ms + hold {a.hold:g} x {a.aim_us / 1000:.2f} ms", file=sys.stderr, flush=True)
+        print(f"start-up {time.monotonic() - T_PROGRAM:.1f} s since the program started: "
+              + ", ".join(f"{k} {v:.1f}" for k, v in phases), file=sys.stderr, flush=True)
+        if not a.delay_only:
+            CON.say(f"TRACKING (ready {time.monotonic() - T_PROGRAM:.1f} s after start, delay {D / 1000:.2f} ms); Ctrl-C to stop")
         if a.delay_only:
             return
         send([("A", "acq"), ("B", "idle")])
@@ -741,7 +930,10 @@ def main():
         moves_file = open(moves_path, "w")
         moves = AsyncWriter(moves_file.write)
         moves.write("start_us\tdone_us\ttarget_us\tstate_us\tbetween\tX\tY\tZ\tdac_x\tdac_y\n")
-        timer = AimLoop(a, cal, galvo, laser, guard, D, moves)
+        timer = AimLoop(a, cal, galvo, laser, guard, D, moves, con=CON)
+        report = TrackReport(a.track_report_ms)
+        stream.tracking = True
+        last_rate = None                                          # (time, frames A, frames B) of the last status
         for cam_n, fr, now, batch_end in stream.tracking_events(timer):
             if t_start is None:
                 t_start = t_print = now
@@ -756,6 +948,9 @@ def main():
                 row = F.row
                 if F.mode != mode0 or row.get("event"):
                     print(f"{F.mode}: {row.get('event') or ''}", file=sys.stderr, flush=True)
+                msg = report.update(F, now)
+                if msg:
+                    CON.say(msg)
                 if row.get("used"):
                     (nis_a if cam_n == "A" else nis_b).append(row["nis"])
                 if not batch_end and not F.ready():
@@ -779,16 +974,22 @@ def main():
                           f"{'' if tm is None else int(now - tm)},{fr['miss']},{fr['grow']},{fr['cmode']},"
                           f"{fr['wx0']},{fr['wy0']},{fr['wx1']},{fr['wy1']},{fr['y0']},{fr['h']},"
                           f"\"{row.get('event') or ''}\",{pu:.2f},{pv:.2f}\n")
-            if now - t_print > 500_000:
+            if now - t_print > (500_000 if a.verbose else 200_000):
                 t_print = now
                 if F.mode == dc.TRACK and F.ekf.n:
                     P, vel = F.ekf.at(now)
-                    obj = (f"object {P[0]:6.0f} {P[1]:6.0f} {P[2]:6.0f} mm  {np.linalg.norm(vel) / 1000:4.1f} m/s  "
+                    obj = (f"TRACK   {P[0]:6.0f} {P[1]:6.0f} {P[2]:6.0f} mm  {np.linalg.norm(vel) / 1000:4.1f} m/s  "
                            f"A {F.n_A} B {F.n_B} updates")
                 else:
-                    obj = f"-- {F.mode} --"
-                print(f"{obj}  dac {galvo.x:5.2f} {galvo.y:5.2f}  frames A {F.stats['a_frames']} B {F.stats['b_frames']}",
-                      file=sys.stderr, flush=True)
+                    obj = f"{F.mode:<7}"
+                fa, fb = F.stats["a_frames"], F.stats["b_frames"]
+                if last_rate is not None and now > last_rate[0]:
+                    dt = (now - last_rate[0]) / 1e6
+                    rates = f"A {(fa - last_rate[1]) / dt:3.0f} B {(fb - last_rate[2]) / dt:3.0f} fps"
+                else:
+                    rates = "A   - B   - fps"
+                last_rate = (now, fa, fb)
+                CON.status(f"{obj}  dac {galvo.x:5.2f} {galvo.y:5.2f}  {rates}")
             if a.duration and t_start is not None and now - t_start > a.duration * 1e6:
                 break
     except KeyboardInterrupt:
@@ -798,13 +999,14 @@ def main():
         # ending on the same Ctrl-C first) used to interrupt this before the laser was off
         signal.signal(signal.SIGINT, signal.SIG_IGN)
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        CON.clear_status()
         laser.close()                                            # first: off, and the pin back to an input
         cam.terminate()
         if not a.no_aim:
             try:
                 galvo.move(5.0, 5.0)
             except Exception as e:  # noqa: BLE001
-                print(f"could not park the galvo: {e}", file=sys.stderr)
+                CON.say(f"WARNING: could not park the galvo: {e}")
         galvo.close()
         log.close()
         log_file.close()
@@ -814,7 +1016,15 @@ def main():
         if lines:
             lines.close()
             lines_file.close()
-        cam.wait()
+        # acam may sit in a write to a full stdout pipe (nothing reads it any more): SIGTERM only sets
+        # its stop flag and the write restarts, so it never exits. Closing the read end makes the
+        # write fail (EPIPE); kill it if it is still there after 3 s.
+        cam.stdout.close()
+        try:
+            cam.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            cam.kill()
+            cam.wait()
         if sfd >= 0:
             os.close(sfd)
     if timer is None:
@@ -829,7 +1039,33 @@ def main():
           f"median lead {med(timer.leads)} ms; galvo left at {galvo.x:.2f} {galvo.y:.2f}; laser {laser.summary()}; "
           f"log {a.log}, moves {moves_path}", file=sys.stderr)
     print(guard.summary() if guard is not None else "jump guard off (--no-jump-guard)", file=sys.stderr)
+    msg = report.end()
+    if msg:
+        CON.say(msg)
+    run_s = (time.monotonic() - T_PROGRAM)
+    acted = [f"{n} {what}" for n, what in (
+        (guard.n_engaged if guard is not None else 0, "jump guard"), (timer.n_clamped, "aims held at the range edge"),
+        (timer.n_stepped, "--max-step cuts"), (timer.n_stalled, "stalled aims"), (timer.n_unsolved, "unsolvable aims")) if n]
+    CON.say(f"stopped after {int(run_s // 60)}:{int(run_s % 60):02d}: {report.n_tracks} tracks, {report.n_reported} long enough "
+            f"to report" + (f" (longest {report.longest_s:.2f} s, fastest {report.fastest:.1f} m/s)" if report.n_reported else "")
+            + "; guardrails: " + (", ".join(acted) if acted else "none acted"))
+
+
+def run():
+    """main() with the console: its errors on the terminal, the console log closed."""
+    try:
+        main()
+    except SystemExit as e:
+        if isinstance(e.code, str):              # raise SystemExit("ERROR: ...")
+            CON.say(e.code)
+            raise SystemExit(1)
+        raise
+    except BaseException:
+        CON.log(traceback.format_exc())          # the traceback: in the log, and on the terminal below
+        raise
+    finally:
+        CON.close()
 
 
 if __name__ == "__main__":
-    main()
+    run()

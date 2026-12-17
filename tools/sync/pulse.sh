@@ -10,7 +10,9 @@ set -e
 HZ=${1:-10}
 HIGH_US=${2:-1000}
 
-chip() { for c in /sys/class/pwm/pwmchip*; do [ -e "$c" ] && echo "$c" && return; done; }
+# no chip: prints nothing, still returns 0 (under set -e, C=$(chip) would otherwise end the script
+# silently when the overlay isn't loaded yet, i.e. at the first start after every reboot)
+chip() { for c in /sys/class/pwm/pwmchip*; do [ -e "$c" ] && echo "$c" && return; done; return 0; }
 
 if [ "$1" = stop ]; then
     C=$(chip)
@@ -20,14 +22,22 @@ if [ "$1" = stop ]; then
     exit 0
 fi
 
+P=$(awk "BEGIN { printf \"%d\", 1e9 / $HZ }")
+D=$((HIGH_US * 1000))
+# already running with these settings: leave it alone (no re-phasing, no waits; start_dual.sh calls this at every start)
+C=$(chip)
+if [ -n "$C" ] && [ -e "$C/pwm0" ] && [ "$(cat "$C/pwm0/enable")" = 1 ] && [ "$(cat "$C/pwm0/period")" = "$P" ] \
+        && [ "$(cat "$C/pwm0/duty_cycle")" = "$D" ]; then
+    echo "pulse on GPIO18: period $P ns, high $D ns (already running)"
+    exit 0
+fi
+
 dtoverlay -l | grep -q ' pwm ' || dtoverlay pwm pin=18 func=2
 sleep 0.5
 C=$(chip)
 [ -n "$C" ] || { echo "no pwm chip after loading the overlay" >&2; exit 1; }
 [ -e "$C/pwm0" ] || echo 0 > "$C/export"
 sleep 0.2
-P=$(awk "BEGIN { printf \"%d\", 1e9 / $HZ }")
-D=$((HIGH_US * 1000))
 echo 0 > "$C/pwm0/enable"
 # period must stay >= duty_cycle at every step
 if [ "$(cat "$C/pwm0/period")" -lt "$D" ]; then echo "$P" > "$C/pwm0/period"; echo "$D" > "$C/pwm0/duty_cycle"

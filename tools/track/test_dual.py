@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -13,7 +14,9 @@ import numpy as np
 
 import dual_core as dc
 import galvo
-from follow3d_dual import AimLoop, DualStream, acam_exposure
+from console import Console
+from follow3d_dual import AimLoop, DualStream, TrackReport, acam_exposure
+from replay_dual import Coverage
 from sim_dual import line
 from snap_view import HDR
 
@@ -94,13 +97,53 @@ class DualTests(unittest.TestCase):
         f.ekf.reset(0, [0, 0, 580])
         self.assertTrue(f._ball_size(3200, 800))
 
+    def test_tiny_b_diameter_does_not_commit_a_foreground_depth(self):
+        # Both A blobs lie on nearly the same epipolar line. The nearer
+        # one is a perfect ray match but would make B's ball only 7 mm.
+        f = dc.Fusion(self.S)
+        ball = np.array([120., 30., 2000.])
+        near = ball * .2
+        a, _ = f.project(ball)
+        wrong, _ = f.project(near)
+        f.ekf.reset(100000, near)
+        f.mode, f.t_a_start, f.t_b_used, f.b_area = dc.TRACK, 100000, 100000, 55
+
+        def observe(dt, blobs):
+            fr = dc.parse_dual(line(dt, 100000 + dt, blobs, 1, 100000, dt, 1000, area=220))
+            f.on_a(fr, 102000 + dt)
+
+        observe(2000, [wrong])
+        self.assertEqual(f.n_A, 0)
+        self.assertIsNone(f.aim_point(106000))
+        observe(4500, [wrong, (a[0], a[1] + 1)])
+        self.assertEqual(f.n_A, 1)
+        self.assertAlmostEqual(f.ekf.x[2], ball[2], delta=40)
+        self.assertFalse(f.ball_size_ok)  # gross correction needs another A hit
+        observe(7000, [wrong])
+        self.assertFalse(f.ready())
+        observe(9500, [a])
+        self.assertTrue(f.ready())
+
+    def test_loose_initial_rays_require_another_a_hit(self):
+        f = dc.Fusion(self.S)
+        p = np.array([0., 0., 2000.])
+        a, _ = f.project(p)
+        f.ekf.reset(100000, p)
+        f.mode, f.t_a_start, f.t_b_used, f.b_area = dc.TRACK, 100000, 100000, 55
+        for dt, offset in [(2500, 9), (5000, 0)]:
+            fr = dc.parse_dual(line(dt, 100000 + dt, [(a[0], a[1] + offset)], 1,
+                                    100000, dt, 1000, area=220))
+            f.on_a(fr, 102000 + dt)
+            self.assertTrue(f.row["used"])
+            self.assertEqual(f.ball_size_ok, offset == 0)
+
     def test_timer_predicts_between_frames_and_expires(self):
         f = dc.Fusion(self.S)
         f.ekf.reset(100000, [0, 0, 2100], sp=1, velocity=[4800, 0, 0])
         f.mode, f.ekf.n, f.n_A, f.ball_size_ok = dc.TRACK, 5, 2, True
         f.t_a_used = f.t_b_used = f.t_meas = 100000
         cal = galvo.Calibration.from_dict(json.loads((CAL / "galvo.json").read_text()))
-        args = SimpleNamespace(range="0.5,9.5", max_step=0, no_aim=False,
+        args = SimpleNamespace(range="0,10.0", max_step=0, no_aim=False,
                                no_predict=False, aim_us=dc.AIM_US, hold=.5)
         device, laser, moves = Mock(x=5., y=5.), Mock(), io.StringIO()
         now = 104000
@@ -132,6 +175,19 @@ class DualTests(unittest.TestCase):
         args.no_aim = True
         self.assertIsNone(timer.tick(f, True, True))
         self.assertEqual(device.move.call_count, 3)
+
+    def test_coverage_keeps_missed_starts_and_excludes_long_brackets(self):
+        cal = galvo.Calibration.from_dict(json.loads((CAL / "galvo.json").read_text()))
+        score = Coverage(self.S, cal)
+        p = np.array([0., 0., 2000.])
+        a, b = score.model.project(p)
+        for t in (0, 3000, 6000, 18000, 21000):
+            score.observe("B", t, dict(cands=[(*b, 55)], tu=-1, tv=-1))
+        for t in (1500, 4500, 11000, 19500):
+            score.observe("A", t, dict(cands=[(*a, 220)], tu=-1, tv=-1))
+        np.testing.assert_array_equal(score.errors(), [np.inf] * 3)
+        score.command(4500, p)
+        np.testing.assert_allclose(score.errors(), [np.inf, 0., np.inf], atol=.01)
 
     def test_bounce_requires_reversal_and_stereo(self):
         for distractor in (True, False):
@@ -317,6 +373,76 @@ class DualTests(unittest.TestCase):
         large, side = dc.tracking_codes(cal, cal.angles(5, 4), cmd, side)
         self.assertEqual(side[1], -1)
         np.testing.assert_allclose(large, cal.codes(*cal.angles(5, 4), [1, -1]))
+
+
+class _Tty(io.StringIO):
+    def isatty(self):
+        return True
+
+
+class ConsoleTests(unittest.TestCase):
+    def test_status_line_rewrites_itself_and_say_keeps_it(self):
+        term = _Tty()
+        with tempfile.TemporaryDirectory() as d:
+            con = Console(f"{d}/c.log", term=term, take_stderr=False)
+            con.status("acquire  dac 5.00 5.00", now=0)
+            con.status("acquire  dac 5.10 5.00", now=0.2)
+            con.say("TRACKING")
+            con.log("only in the file")
+            con.close()
+            log = Path(d, "c.log").read_text()
+        out = term.getvalue()
+        self.assertEqual(out.count("\n"), 1)                       # one permanent line: the say()
+        self.assertIn("\r\x1b[Kacquire  dac 5.10 5.00", out)
+        self.assertTrue(out.endswith("acquire  dac 5.10 5.00\r\x1b[K"))   # redrawn after the say, cleared at close
+        self.assertNotIn("only in the file", out)
+        self.assertIn("only in the file", log)
+        self.assertIn("acquire  dac 5.00", log)                    # status into the file every 0.5 s
+        self.assertNotIn("5.10", log)
+
+    def test_notice_is_rate_limited_and_counts_repeats(self):
+        term = io.StringIO()
+        con = Console(None, term=term, take_stderr=False)
+        for t in (0, 0.5, 1.0, 2.5):
+            con.notice("clamp", "aim held", now=t)
+        lines = term.getvalue().splitlines()
+        self.assertEqual(len(lines), 2)
+        self.assertIn("[2 more since the last notice]", lines[1])
+
+    def test_stderr_goes_to_the_file_only(self):
+        term = io.StringIO()
+        with tempfile.TemporaryDirectory() as d:
+            before = sys.stderr
+            con = Console(f"{d}/c.log", term=term)
+            print("recal: details", file=sys.stderr)
+            con.close()
+            self.assertIs(sys.stderr, before)
+            self.assertIn("recal: details", Path(d, "c.log").read_text())
+        self.assertEqual(term.getvalue(), "")
+
+
+class TrackReportTests(unittest.TestCase):
+    def fusion(self, mode, used=1, ready=True, v=(3000.0, 0, 4000.0), p=(0, 0, 2000.0), event=""):
+        F = SimpleNamespace(mode=mode, row=dict(used=used, event=event), ekf=SimpleNamespace(n=5, x=np.r_[p, v, 0, 0, 0]))
+        F.ready = lambda: ready
+        return F
+
+    def test_reports_speed_of_a_long_track_only(self):
+        r = TrackReport(min_ms=150)
+        for i in range(30):                                       # 0.29 s at 10 ms
+            self.assertIsNone(r.update(self.fusion(dc.TRACK), i * 10_000))
+        msg = r.update(self.fusion(dc.ACQUIRE), 300_000)
+        self.assertIn("ball tracked 0.29 s: speed 5.0 m/s", msg)
+        for i in range(5):                                        # 40 ms: not reported
+            r.update(self.fusion(dc.TRACK), 400_000 + i * 10_000)
+        self.assertIsNone(r.update(self.fusion(dc.ACQUIRE), 500_000))
+        self.assertEqual((r.n_tracks, r.n_reported), (2, 1))
+
+    def test_unsettled_samples_do_not_count(self):
+        r = TrackReport(min_ms=150)
+        for i in range(30):
+            r.update(self.fusion(dc.TRACK, ready=False), i * 10_000)
+        self.assertIsNone(r.update(self.fusion(dc.ACQUIRE), 300_000))
 
 
 if __name__ == "__main__":

@@ -432,7 +432,7 @@ def main():
     ap.add_argument("--peer", type=int, default=5005, help="UDP port for camera A's (Pi 3B) frame lines")
     ap.add_argument("--calib", default="calib/galvo-2026-12-14-fast", help="dir with stereo.json and galvo.json, relative to the repo")
     ap.add_argument("--duration", type=float, default=0, help="s of tracking (0 = until stopped)")
-    ap.add_argument("--range", default="0.5,9.5", help="DAC limits, V")
+    ap.add_argument("--range", default="0,10.0", help="DAC limits, V (default: the DAC's whole 0-10 V range)")
     ap.add_argument("--max-step", type=float, default=1.0, help="largest DAC change per frame, V")
     ap.add_argument("--max-gap", type=float, default=10.0, help="largest distance between the two rays, mm")
     ap.add_argument("--max-epi", type=float, default=6.0,

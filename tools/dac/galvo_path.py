@@ -40,8 +40,8 @@ def main():
     ap.add_argument("--log", default="galvo_path.csv")
     a = ap.parse_args()
     cx, cy = (float(v) for v in a.center.split(","))
-    if not (0.5 <= cx - a.amp and cx + a.amp <= 9.5 and 0.5 <= cy - a.amp and cy + a.amp <= 9.5):
-        ap.error("path leaves 0.5..9.5 V")
+    if not (0 <= cx - a.amp and cx + a.amp <= 10 and 0 <= cy - a.amp and cy + a.amp <= 10):
+        ap.error("path leaves 0..10 V")
     for s in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(s, _exit)
 

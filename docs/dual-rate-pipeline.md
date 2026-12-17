@@ -232,14 +232,62 @@ When it engages, the tracker prints `jump guard: ...`, and the end summary says 
 
 The cameras turn between runs (camera B's pitch: -0.19 deg overnight 12-15/16, -1.1 deg on 12-16 evening, when the stored calibration missed by 86 mm), and the galvo's horizontal axis changes its zero and scale. So `follow3d_dual.py` now recalibrates at every start (`--startup recal`, the default; `zero` = the old 3x3 offset zero, `none` / `--no-zero` = as stored):
 
-1. **Galvo warm-up**, 20 s (`--recal-warmup`): the galvo traces the grid's outline. In the first ~13 s of motion its horizontal mirror wanders by up to +-20 px against the same codes later (campaign grids of 12-15, 12-16, 12-16b, both cameras alike); after the warm-up two passes of the grid agreed within 1.5 px.
-2. **Grid**, 7x7 codes at 5 +- 3 V (`--recal-grid`, `--recal-span`), each approached from 0.5 V below, the centre again at the start and the end (drift check, 3 px). For each code fastcam's band is put on the row where acam sees the spot, and each camera's spot frames are taken while the galvo stands still (no frame pairing: fastcam's lines arrive some ms late). acam takes "spot 1" frames as whole frames at 1 ms and gain 1x (`acam -s`, `-i`): at SLOW's 9.75 ms the spot was always "too big" (open point 7). About 15 s.
+1. **Galvo warm-up**, none by default since the galvo rewiring of 2026-12-17 afternoon (see "No warm-up after the rewiring" below); before: 20 s, or 10 s when the last start-up scan ended less than 3 min ago (`--recal-warmup-long`, `--recal-warmup-short`, `--recal-rested-s`; `--recal-warmup` forces one; since 2026-12-17, see "Shorter start-up" below): the galvo traces the grid's outline. In the first ~13 s of motion its horizontal mirror wanders by up to +-20 px against the same codes later (campaign grids of 12-15, 12-16, 12-16b, both cameras alike); after the warm-up two passes of the grid agreed within 1.5 px.
+2. **Grid**, 7x7 codes at 5 +- 3 V (`--recal-grid`, `--recal-span`), each approached from 0.5 V below and measured from 15 ms after the move (`--recal-settle-ms`; 30 until 2026-12-17), the centre again at the start and the end (drift check, 3 px). For each code fastcam's band is put on the row where acam sees the spot, and each camera's spot frames are taken while the galvo stands still (no frame pairing: fastcam's lines arrive some ms late). acam takes "spot 1" frames as whole frames at 1 ms and gain 1x (`acam -s`, `-i`): at SLOW's 9.75 ms the spot was always "too big" (open point 7). About 4.3 s.
 3. **Fit** (`tools/stereo/recal.py`): camera B's pitch and roll (epipolar condition, needs no distance) and the galvo's two offsets and two gains (the beam through the triangulated spot), robustly, every 4th code held out. **Yaw is kept**: it trades almost one-for-one against the galvo's horizontal offset (correlation 0.94-0.97). With a tape measurement, `--wall-mm` (top front edge of the front rail, level, to the wall) sets it.
 4. **Accepted** if >= 12 spots fit, epipolar median <= 1 px, held-out codes miss by <= 4 mrad median / 10 max, pitch and roll within 2 deg of the stored ones. Saved to `~/runs/recal_<time>/` (stereo.json, galvo.json, spots.csv, report.txt) and used for the run (`Fusion.set_stereo`). If rejected (or the scan fails), **the tracker stops with an error** (since 2026-12-16 late; before, it fell back to the newest accepted recal of the last 24 h, else `--calib` as stored): start again, or pass `--startup none` to run with `--calib` as stored. A rejected recal's spots.csv and report.txt are still saved.
 
 Offline (`python tools/stereo/recal.py --check`, the 7x7 grid taken from the campaigns' grid runs, scored on their separate hold-out runs): 12-15 2.8-3.0 mm median (stored, fitted to that campaign: 2.6), 12-16 2.0 mm (stored 5.0), 12-16b 3.3 mm (stored 86). Refitting only the offsets left 12-16 at 5.2-5.8 mm: the gains must be refitted. Passes recorded right after switch-on (the warm-up drift) were rejected. Live (12-16, 22:00, no SciPy on the Pi: own Levenberg-Marquardt, same results): 49 codes, 0 dropped, epipolar median 0.56-0.77 px, held out 3.1-3.5 mrad, pitch -1.107/-1.108 deg in two starts; scored on the evening campaign's hold-out run (recorded an hour before) 5.1 mm median, stereo part 0.30 px.
 
-**The galvo's horizontal axis is not stable.** The two live starts, a minute apart, saw its response at -62.6 and -51.5 px/V (camera B; both cameras alike), the vertical at -67.9 and -67.8. Within one start it held (two passes within 1.5 px). Together with the warm-up wander, the sudden ~16-20 px jumps in campaign grids and the rectangle's jumping corners, this points at DAC channel 1's path (connector, analog stage, the driver's input). The recalibration absorbs whatever state it finds at the start; a change during a run still moves the aim.
+### Shorter start-up (2026-12-17)
+
+`start_dual.sh` to "lead: D ..." took ~41 s (40.9-41.6 s in three starts, 01:41-01:52); now 28 s, and 18 s for a start within 3 min of the last one (a rejected recal, a quick restart). The line `start-up ... s since the program started: ...` gives the phases:
+
+| | before | now | results |
+|---|---|---|---|
+| ssh, stop leftovers, build, pulse, fastcam up | 5.0-6.9 s | 1.4-1.6 s | - (one shared ssh connection per Pi, both Pis at once; `pulse.sh` leaves a running pulse alone) |
+| galvo warm-up | 20 s | 20 s, 10 s within 3 min of the last start-up scan | see below |
+| grid scan | 5.1 s | 4.2 s | settle 15 ms instead of 30: same within the noise of two scans in a row (mean 0.24 mrad either way, 7 sessions) |
+| fit (`recal.py`) | 7-10 s | 0.7 s | same to 1e-9 (the spots are undistorted once, the beam model is vectorised; `tools/stereo/test_recal.py`) |
+| background re-learn | 0.9 s | 0.2 s | same; it runs while the fit computes |
+| delay test | 1.7 s | 1.2 s | same (`fit_ramp`: prefix sums instead of a ramp per grid point, same choice on 300 random sets); D 0.87-0.90 ms before and after |
+
+How the warm-up was chosen: paired scans in one session (one program running warm-up, scan and fit several times in a row with acam and fastcam), so that the galvo's run-to-run state changes (below) don't enter. Aim difference between two calibrations = for the same spots, each triangulates with its own stereo and solves DAC codes with its own galvo model; the angle between the two beams (median over the grid). A scan after W s of warm-up against one after 20 s, 1-3 min after the last session: W = 3 s 1.36 mrad, 5 s 0.77 / 0.53, 8 s 0.55, 10 s 0.22; two scans in a row 0.09-0.45. Then 10 s vs 20 s vs 30 s in one session, by the rest before it (time since the last session's scan):
+
+| rest | 10 s vs 20 s | 20 s vs 30 s |
+|---|---|---|
+| 1 min | 0.60, 0.48, 0.50, 0.54 | 0.18, 1.06, 0.34 |
+| 3 min | 0.72, 0.23, 0.22 | 0.38, 0.14 |
+| 5 min | **1.93**, 0.29, **3.64** | 0.32, 0.42 |
+| 10 min | **1.35** | 9.39 (the "bad state" below ended between 20 and 30 s) |
+| 15 min | **1.21** | - |
+
+Within 3 min of the last scan, 10 s gives what 20 s gives (as close as 20 s and 30 s are); after longer rests the 10-20 s stretch still moves the result, so 20 s stays. The rest is the age of `~/.llts_galvo_warm`, touched when a start-up recal's warm-up and scan are done (not the galvo position file: the tracker parks the galvo at its exit, so a run that idled for 10 min would look freshly moved). Live, 02:56-02:57: a start after a rest took 20 s of warm-up and was ready at 28.0 s, a restart 34 s later took 10 s and was ready at 17.7 s; the two aimed 0.30 mrad apart (offsets within 0.001 V). For scale, the old start-up's own results from separate starts differed by 0.5-7.4 mrad (five accepted starts 12-16 23:56 to 12-17 00:44), and over 12 minutes of alternating starts both moved together (horizontal offset 4.250 -> 4.185 V); neighbouring old/new starts differed as much as neighbouring old/old ones. Delay test D: old 0.87, 0.88 ms (and one poor fit, 1.30 ms), new 0.88, 0.88, 0.88, 0.90, 0.88 ms.
+
+A probe from rest (galvo parked ~12 min, then 1 s chunks of the warm-up motion with seven codes measured after each, acam): +-8 px in the first 2 s, then a +-2 px plateau until ~18 s, under 0.5 px after ~30 s against the state after 60 s. Resting at 5/5 V afterwards, the horizontal axis jumped on its own after ~45 s (+27 px at the centre, +5..+15 px at the other codes, growing): the instability below, not the warm-up. Settling: acam spot frames starting 5-10 ms after a move are within 0.08 px (median, p90 0.5) of where the spot ends up.
+
+**acam left running at the end of a run** (fixed): when the tracker stopped while acam was writing to a full stdout pipe (nothing read it any more), acam's SIGTERM only set its stop flag, the write restarted, and `follow3d_dual.py` waited for it forever (seen 2026-12-17, 00:53). It now closes the pipe and kills acam after 3 s.
+
+**The galvo's horizontal axis is not stable.** The two live starts, a minute apart, saw its response at -62.6 and -51.5 px/V (camera B; both cameras alike), the vertical at -67.9 and -67.8. Within one start it held (two passes within 1.5 px). Together with the warm-up wander, the sudden ~16-20 px jumps in campaign grids and the rectangle's jumping corners, this points at DAC channel 1's path (connector, analog stage, the driver's input). The recalibration absorbs whatever state it finds at the start; a change during a run still moves the aim. 2026-12-17: the horizontal axis also takes a "bad" state for minutes at a time: its gain fits at 0.025-0.027 rad/V instead of 0.029-0.034, the response is S-shaped (a ~20 px step between 4 and 5 V on channel 1), held-out codes miss by 4-6.5 mrad and the recal is REJECTED. A shorter warm-up doesn't cause it: in paired sessions the scans after 3-10 s and after 20 s were in it alike; once, after a 10 min rest, it ended between 20 and 30 s of warm-up. 00:52-01:57: 19 of 32 fitted scans (old and new start-up, paired sessions) were in it and 17 of those were rejected; none in the normal state was rejected for its fit (3 more failed the drift check). Starting again usually helps within minutes; the cause is open (DAC channel 1's path, above). All observations, hypotheses and tests: [galvo-horizontal-axis.md](galvo-horizontal-axis.md).
+
+### No warm-up after the rewiring (2026-12-17 afternoon)
+
+The galvo's wander and jumps came from loose wiring shared by both axes ([galvo-horizontal-axis.md](galvo-horizontal-axis.md), "Tests 2026-12-17 afternoon"). After the rewiring, back-to-back 7x7 grid passes from rest (fastrig, both cameras, wall at 0.91 m) were measured against the last three passes:
+
+| rest before | first pass (no warm-up) | after ~8 s | later passes |
+|---|---|---|---|
+| 2 min | 0.55 / 0.31 px | 0.24 / 0.21 px | within +-0.12 px |
+| 11 min | 0.44 / 0.37 px | 0.17 / 0.02 px | within +-0.2 px |
+
+(camera B, u / v; 1 px is about 1.05 mrad). The rest no longer matters, and the first pass is within ~0.6 mrad of a warm galvo. Before, it was +-8 px in the first 2 s, and 10 s vs 20 s of warm-up still differed by 1.2-3.6 mrad after 5-15 min of rest. `--recal-warmup-long` and `--recal-warmup-short` now default to 0 s (were 20 and 10). `--recal-warmup N` still forces a warm-up.
+
+Live, 15:35-15:36, five starts in a row (`start_dual.sh --duration 2`, first after 17 min of rest): all accepted with all 49 codes, held out 2.66-3.02 mrad median, scan repeat drift 0.7-1.7 px (limit 3), D 0.85-0.89 ms. From the command to "lead: D" took 10.4 s for the first start (new ssh connections) and 9.0-9.2 s for the others (program start-up 7.8-7.9 s: recal 5.9, background 0.4-0.6, delay test 1.2). Before: 28 s, or 18 s within 3 min of the last start. Aim difference between the starts: 0.07-0.45 mrad median. One start sat 0.5-0.6 px off on both axes and differs from the others by 0.7-1.2 mrad. Before the rewiring, separate starts differed by 0.5-7.4 mrad.
+
+The scan took 5.3 s here (4.2 s at the usual 2-3 m). Most of it is acam's 6 whole frames per code at 100 fps. Fewer frames per code (`scan_spots(frames=...)`) could save ~2 s, but that is not tested yet.
+
+Open: six starts 20 min earlier (15:12-15:19, the Pis ~15 min after a reboot, same scene) saw camera B's spot at only 20-25 of 49 codes, including the centre ("fastcam 0 frames"). Each start took ~60 s, and every delay test failed. The cause is not known. The sync pulse had just been restarted (see `pulse.sh` below), and the clocks of freshly booted Pis may still be settling.
+
+`pulse.sh` bug (fixed 2026-12-17): the "already running" check added that night called `chip()` before the pwm overlay was loaded. With no pwm chip, `chip()` returned non-zero, and `set -e` ended the script silently. So the first start after every reboot of the Pi 4B stopped with "sync pulse failed". `chip()` now returns 0 when there is no chip.
 
 ## Recorded run 2026-12-16 22:15 (60 s, snapshots)
 
@@ -352,6 +400,31 @@ At the bounce a full-frame A observation arrived about 21 ms late. Keep up to te
 The dual launcher now sets 3.1 ms and gain 200 for full-frame search. At 5,100 px/s this reduces motion smear from about 50 to 16 px. A simulated sweep on recorded backgrounds supported the change. Real noise and flicker need checking. FAST and spot settings are unchanged. Explicit acam exposure or gain options retain their prior behaviour. Pass `-- -E 0 -j 64` for the original full-frame settings.
 
 On the original camera lines, the first predicted mirror response moved from 57.2 to 42.9 ms after detection and the response to the rebound came 63.5 ms sooner. On the 23:37 run the median across 14 matched long tracks moved from 55.2 to 43.4 ms. Other recordings showed smaller gains. See `recordings/track_20261217_000103/README.md` and `check_throw.py` in the local recordings for timing assumptions and the coverage comparison.
+
+## Earlier lock in clutter, 2026-12-17 15:49
+
+In `recordings/track_20261217_154902`, five throws started with camera B following the ball and camera A supplying a much nearer object. For example, on A frame 1350 the closest pair of rays gave a depth of 399 mm. B's blob would then be only 8 mm across. Another candidate gave 1,801 mm depth and diameters of about 36 and 38 mm. The old filter committed to the nearer depth, rejected subsequent ball detections and waited for a new acquisition.
+
+At the first depth update, skip candidates that imply a B diameter below 15 mm. The existing size requirement before aiming still uses 20–65 mm in B. If the depth changes by more than a factor of two or the ray gap exceeds 6 mm per metre (6 mm minimum), require another accepted A observation before aiming. The voltage limits, exposure, prediction model and freshness checks are unchanged.
+
+**Offline replay.** Compared with `dual_core.py` at `958479d`, the first modeled mirror responses on throws starting around 6.17, 15.88, 34.66, 50.90 and 57.98 s came 135, 140, 180, 118 and 155 ms earlier. The response at 18.1 s came 7 ms later and the rebound at 34.88 s lost about 30 ms. On 2,131 reachable samples with recent predictions in both runs, median modeled miss barely changed (3.73 to 3.71 mm).
+
+| Recording | Reachable samples | Within 20 mm before | Within 20 mm after |
+|---|---:|---:|---:|
+| 20261217_154902 | 2,372 | 2,074 (87.4%) | 2,206 (93.0%) |
+| 20261217_000103 | 585 | 504 (86.2%) | 500 (85.5%) |
+| 20261216_233719 | 1,325 | 1,196 (90.3%) | 1,199 (90.5%) |
+| 20261216_230405 | 1,059 | 898 (84.8%) | 918 (86.7%) |
+
+`--coverage` uses the recorded blobs independently of which ones replay accepted. It interpolates B across gaps up to 7.5 ms at A's exposure, checks size and ray agreement, and keeps centres within 0–10 V. Missing predictions and holds older than 10 ms count as misses. Samples are weighted by camera frames, so fast bands count more than slow searches. The model uses each run's calibration with the same 600 µs per frame, 600 µs solve/write and 0.85 ms mirror delay across runs. On the latest run the gain stayed above five percentage points with 350/500 and 900/850 µs frame/write times.
+
+These estimates reuse the original camera searches and assume nominal mirror geometry with voltage clipping. They omit hysteresis, jump limiting, the deadband and physical spot measurements. In the actual 15:49 run 1,243 of 4,821 writes reached a voltage limit.
+
+```sh
+d=recordings/track_20261217_154902
+python3 -B tools/track/replay_dual.py "$d"/*.csv --calib "$d"/recal* --coverage --frame-us 600 --delay-ms 0.85
+python3 -B tools/track/test_dual.py
+```
 
 ## Open points, to check on the hardware
 1. **Pi 4B CPU:** before the 22:28 replay changes, with camera A capped at 400 fps the fusion took ~72 % of a core (acam 25 %). Measure the new loop live, including galvo moves, and watch the lines' `lag_us` in the CSV. Raising `--a-max-fps` needs a faster fusion.

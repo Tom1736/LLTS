@@ -3,7 +3,7 @@
 compare calibrations and fusion settings on the same recording. Runs on the PC.
 
   replay_dual.py RUN [--calib DIR ...] [--gate 16] [--lost-runs 20] [--a-lost-ms 60] [--a-px 1.5] [--b-px 1.0]
-                 [--score] [--timing] [--q 1e9] [--init-sv 3000] [--init-sa 3e4] [--reanchor-sv 1500]
+                 [--score] [--timing] [--coverage] [--q 1e9] [--init-sv 3000] [--init-sa 3e4] [--reanchor-sv 1500]
 
 RUN: the run's log without extension (~/runs/follow3d_dual_<time>: its .csv and _lines.txt).
 Frames in a poll are fused in exposure order. A poll is reconstructed from the CSV's
@@ -59,12 +59,93 @@ def batches(run):
         yield now, batch
 
 
+class Coverage:
+    """Score periodic holds against stereo detections, including missed starts.
+    The sample set is independent of replay's accepted frames. This models
+    nominal beam geometry and clipping, not actual laser hits."""
+    def __init__(self, S, cal):
+        from follow3d_crop import FastAim
+        self.model = dc.Fusion(S)
+        self.cal, self.aim = cal, FastAim(cal.g)
+        self.obs = {"A": [], "B": []}
+        self.rays = []
+
+    def observe(self, cam, t, fr):
+        if not fr["cands"]:
+            return
+        # Prefer unambiguous frames. With competing blobs require a
+        # nearby target from the camera's own tracker.
+        def distance(p):
+            return np.hypot(p[0] - fr["tu"], p[1] - fr["tv"])
+        blob = min(fr["cands"], key=distance)
+        if len(fr["cands"]) > 1 and (fr["trk"] != 1 or fr["miss"] or distance(blob) > max(8., 2 * fr["tr"])):
+            return
+        self.obs[cam].append((t, *blob))
+
+    def codes(self, p):
+        return self.cal.codes(*self.aim.angles_for(p))
+
+    def command(self, t, point):
+        volts = np.clip(self.codes(point), 0., 10.)
+        if np.isfinite(volts).all():
+            origin, direction = self.cal.beam(*volts)
+            self.rays.append((t, *origin, *direction))
+
+    def samples(self):
+        # Interpolate short B brackets at A's exposure. Exclude very
+        # different rays, implausible sizes and unreachable ball centres.
+        f = self.model
+        b = np.asarray(sorted(self.obs["B"]))
+        if len(b) < 2:
+            return
+        for t, u, v, area in sorted(self.obs["A"]):
+            j = b[:, 0].searchsorted(t)
+            if j == 0 or j == len(b):
+                continue
+            left, right = b[j - 1], b[j]
+            dt = right[0] - left[0]
+            if not 0 < dt <= 7500:
+                continue
+            _, x, y, other = left + (right - left) * ((t - left[0]) / dt)
+            p, gap = f.triangulate(f.zA(u, v), f.zB(x, y))
+            z = p[2]
+            if not (f.depth[0] < z < f.depth[1] and gap < .005 * z):
+                continue
+            da = 2 * np.sqrt(area / np.pi) * z / f.KA_[1, 1]
+            db = 4 * np.sqrt(other / np.pi) * z / f.KB_[1, 1]
+            if 15 <= da <= 75 and 20 <= db <= 65 and all(0. <= volts <= 10. for volts in self.codes(p)):
+                yield t, *p
+
+    def errors(self):
+        """One distance per reachable sample. Missing or stale holds count as misses."""
+        samples = np.asarray(list(self.samples()))
+        if not len(samples) or not self.rays:
+            return np.full(len(samples), np.inf)
+        rays = np.asarray(self.rays)
+        t = samples[:, 0]
+        j = rays[:, 0].searchsorted(t, side="right") - 1
+        fresh = (j >= 0) & (t - rays[j, 0] <= 10000)
+        delta = samples[:, 1:] - rays[j, 1:4]
+        miss = np.linalg.norm(np.cross(delta, rays[j, 4:]), axis=1)
+        return np.where(fresh, miss, np.inf)
+
+    def report(self):
+        miss = self.errors()
+        if not len(miss):
+            print("   no reachable stereo samples")
+            return
+        held, hits = np.isfinite(miss).sum(), (miss < 20).sum()
+        print(f"   periodic coverage: {held} recent predictions, nominal beam within 20 mm at "
+              f"{hits}/{len(miss)} reachable stereo samples ({100 * hits / len(miss):.1f}%)")
+
+
 class TimingScore:
     """Isolate command timing with the same fusion and the same camera lines.
     Compare the point held at each later A detection, excluding long gaps.
     Model a step at the mirror midpoint and no clipping or jump limiting.
     Polls cannot be interrupted while fusing or during solve/write."""
-    def __init__(self, period, delay_us, work_us=600):
+    def __init__(self, period, delay_us, work_us=600, coverage=None):
+        self.coverage = coverage
         self.period, self.delay, self.work = period, delay_us, work_us
         self.due = [-np.inf, -np.inf]
         self.busy = [-np.inf, -np.inf]
@@ -78,6 +159,8 @@ class TimingScore:
             self.due[i] = -np.inf
             return False
         self.commands[i].append((effective, *F.project(point)[0]))
+        if i == 1 and self.coverage:
+            self.coverage.command(effective, point)
         self.due[i] = t + period
         self.busy[i] = t + self.work
         return True
@@ -98,6 +181,8 @@ class TimingScore:
                 self._command(F, t, i, period)
 
     def report(self, observed):
+        if self.coverage:
+            self.coverage.report()
         if not observed or not all(self.commands):
             return
         samples = np.asarray(observed)
@@ -144,6 +229,8 @@ class AimScore:
             if not r.get("t_meas_us"):
                 continue
             t = int(r["t_meas_us"])
+            if self.timing and self.timing.coverage:
+                self.timing.coverage.observe(cam, t, fr)
             if r["mode"] != dc.TRACK:
                 self.latest = None
             elif int(r["used"]):
@@ -173,7 +260,7 @@ class AimScore:
             angles = self.aim.angles_for(p, self.angles)
             if np.isfinite(angles).all():
                 target, side = dc.tracking_codes(self.cal, angles, self.codes, self.side)
-                cmd = self.guard(*np.clip(target, .5, 9.5), *self.codes, now)
+                cmd = self.guard(*np.clip(target, 0., 10.), *self.codes, now)
                 if max(abs(cmd[c] - self.codes[c]) for c in (0, 1)) > .002:
                     self.codes, self.side = cmd, side
                 self.angles = angles
@@ -282,6 +369,7 @@ def main():
     ap.add_argument("--fps", type=float, default=300.0)
     ap.add_argument("--score", action="store_true", help="compare logged moves and replay predictions against later acam blobs")
     ap.add_argument("--timing", action="store_true", help="compare frame-only and periodic holds on the same fusion")
+    ap.add_argument("--coverage", action="store_true", help="include --timing and model periodic beam coverage at 0–10 V")
     ap.add_argument("--aim-us", type=float, default=dc.AIM_US, help="--timing: nominal period in us")
     ap.add_argument("--delay-ms", type=float, default=.95, help="--timing: measured mirror delay in ms (23:37 run)")
     ap.add_argument("--frame-us", type=float, default=450, help="--score: estimated processing time per frame in a poll (Pi 4B)")
@@ -290,18 +378,21 @@ def main():
     ap.add_argument("--init-sa", type=float, default=3e4, help="track start: acceleration uncertainty, mm/s^2")
     ap.add_argument("--reanchor-sv", type=float, default=1500.0, help="camera A's first frame: speed uncertainty, mm/s")
     a = ap.parse_args()
-    if a.timing and (not np.isfinite(a.aim_us) or a.aim_us <= 0):
+    if (a.timing or a.coverage) and (not np.isfinite(a.aim_us) or a.aim_us <= 0):
         ap.error("--aim-us must be positive")
     run = a.run[:-4] if a.run.endswith(".csv") else a.run
     for cdir in a.calib or ["calib/galvo-2026-12-15d-fast"]:
         S = stereo.Stereo.from_json(os.path.join(ROOT, cdir, "stereo.json"))
         cal_path = os.path.join(ROOT, cdir, "galvo.json")
         cal = None
-        if a.score and os.path.exists(cal_path):
+        if (a.score or a.coverage) and os.path.exists(cal_path):
             with open(cal_path) as f:
                 cal = galvo.Calibration.from_dict(json.load(f))
-        timing = TimingScore(a.aim_us, a.delay_ms * 1000) if a.timing else None
-        score = AimScore(a.frame_us, cal, timing) if a.score or timing else None
+        if a.coverage and cal is None:
+            ap.error("--coverage needs galvo.json in the calibration directory")
+        coverage = Coverage(S, cal) if a.coverage else None
+        timing = TimingScore(a.aim_us, a.delay_ms * 1000, coverage=coverage) if a.timing or a.coverage else None
+        score = AimScore(a.frame_us, cal if a.score else None, timing) if a.score or timing else None
         segs, why, per, st = replay(run, S, score=score, gate_nis=a.gate, lost_runs=a.lost_runs, a_lost_us=a.a_lost_ms * 1000,
                                     a_px=a.a_px, b_px=a.b_px, b_period_us=1e6 / a.fps, q=a.q, init_sv=a.init_sv,
                                     init_sa=a.init_sa, reanchor_sv=a.reanchor_sv)

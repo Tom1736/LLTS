@@ -585,6 +585,34 @@ class CA3:
         return pos, vel
 
 
+def fit_ramp(x, y):
+    """Grid search for the delay test: the ramp clip((x - D0) / tau, 0, 1) closest to y (least
+    squares) over D0 = -2..12 ms in 20 us and tau = 0.1..6 ms in 50 us steps. Returns (sse, D0, tau).
+    The error of every (D0, tau) comes from prefix sums over x sorted (the ramp is 0 below D0, 1
+    above D0 + tau, linear in between), not from a ramp per grid point: same choice as that (checked
+    on 300 random sets, 2026-12-17), ~10x faster (0.4 s -> 0.04 s on the Pi 4B)."""
+    o = np.argsort(x, kind="stable")
+    xs, ys = np.asarray(x, float)[o], np.asarray(y, float)[o]
+    c = lambda a: np.r_[0.0, np.cumsum(a)]            # noqa: E731
+    Sy2, S1my2 = c(ys * ys), c((1 - ys) ** 2)
+    S1, Sx, Sx2, Sy, Sxy = c(np.ones_like(xs)), c(xs), c(xs * xs), c(ys), c(xs * ys)
+    n = len(xs)
+    D0s = np.arange(-2000, 12000, 20.0)
+    lo = np.searchsorted(xs, D0s, side="right")      # x <= D0: ramp 0
+    best = (np.inf, 0, 0)
+    for tau in np.arange(100, 6000, 50.0):
+        hi = np.maximum(np.searchsorted(xs, D0s + tau, side="left"), lo)   # x >= D0 + tau: ramp 1
+        seg = lambda S: S[hi] - S[lo]                 # noqa: E731
+        # in between: ((x - D0) / tau - y)^2 = (x^2 - 2 x D0 + D0^2) / tau^2 - 2 (x - D0) y / tau + y^2
+        mid = ((seg(Sx2) - 2 * D0s * seg(Sx) + D0s ** 2 * seg(S1)) / tau ** 2
+               - 2 * (seg(Sxy) - D0s * seg(Sy)) / tau + seg(Sy2))
+        err = Sy2[lo] + (S1my2[n] - S1my2[hi]) + mid
+        i = int(np.argmin(err))
+        if err[i] < best[0]:
+            best = (err[i], D0s[i], tau)
+    return best
+
+
 def delay_test(stream, galvo, cmd, steps=40, step_v=0.1, band_h=80):
     """Command -> spot moving in camera B: returns (D in us, report lines) or (None, report lines)."""
     rep = []
@@ -659,15 +687,7 @@ def delay_test(stream, galvo, cmd, steps=40, step_v=0.1, band_h=80):
     if len(xs) < 10:
         return None, [f"delay test: only {len(xs)} usable steps"]
     x, y = np.concatenate(xs), np.concatenate(ys)
-    best = (np.inf, 0, 0)
-    D0s = np.arange(-2000, 12000, 20.0)
-    for tau in np.arange(100, 6000, 50.0):
-        m = np.clip((x[None, :] - D0s[:, None]) / tau, 0, 1)
-        err = ((m - y[None, :]) ** 2).sum(1)
-        i = int(np.argmin(err))
-        if err[i] < best[0]:
-            best = (err[i], D0s[i], tau)
-    sse, D0, tau = best
+    sse, D0, tau = fit_ramp(x, y)
     D = D0 + tau / 2
     rms = math.sqrt(sse / len(x))
     rep.append(f"delay test: {len(xs)} steps of {np.median(moves):.1f} px, {len(x)} frames: the spot starts moving "
@@ -778,7 +798,7 @@ def main():
     ap.add_argument("--calib", default="calib/galvo-2026-12-14-fast", help="dir with stereo.json and galvo.json, relative to the repo")
     ap.add_argument("--duration", type=float, default=0, help="s of tracking (0 = until stopped)")
     ap.add_argument("--fps", type=float, default=400, help="frame rate of both cameras (aimcam_crop -f; the Pi 3B's script must match)")
-    ap.add_argument("--range", default="0.5,9.5", help="DAC limits, V")
+    ap.add_argument("--range", default="0,10.0", help="DAC limits, V (default: the DAC's whole 0-10 V range)")
     ap.add_argument("--max-step", type=float, default=0, help="largest DAC change per frame, V (0 = no limit)")
     jump_guard.add_args(ap)
     ap.add_argument("--max-gap", type=float, default=10.0, help="largest distance between the two rays, mm (up to 1 m depth; scaled by depth / 1 m beyond)")

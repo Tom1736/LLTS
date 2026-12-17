@@ -14,7 +14,7 @@ engages it: that is one big step, or one reversal.
 
 While engaged the command moves towards the request at most `slew_v_s` volts per second (largest
 axis, a straight line in X/Y), so a flip-flop between A and B becomes a small dither between them
-and a real move still gets there (100 V/s: across the whole 9 V range in 90 ms). The guard lets go
+and a real move still gets there (100 V/s: across the whole 10 V range in 100 ms). The guard lets go
 `release_ms` after the last reversal.
 
 Why it doesn't touch real tracking: a real object moves the aim by ~0.1 V per frame at 400 fps
